@@ -2,8 +2,12 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ropey::Rope;
 use std::{
     borrow::Cow,
+    fmt,
     ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -84,13 +88,274 @@ pub struct BlockLine {
     pub heading: Option<(u8, String)>,
     prefix: String,
 }
+/// A chunk of `Headings` splits in two when it has more than twice this many headings.
+const CHUNK: usize = 64;
+/// One heading in a chunk: its line as an offset from the chunk base, its level and its name.
+type Entry = (usize, (u8, String));
+
+/// The headings of a document, by line and in line order.
+///
+/// The headings are kept in chunks. A chunk keeps its lines as offsets from a base line, so
+/// when lines are added or removed, a chunk after the change only moves its base. An edit
+/// then costs one step for each chunk, not one step for each heading.
+#[derive(Clone, Default)]
+pub struct Headings {
+    chunks: Vec<Chunk>,
+    len: usize,
+    /// The line of each heading, for `iter`. It is made on the first `iter` after a change.
+    lines: OnceLock<Vec<usize>>,
+}
+#[derive(Clone)]
+struct Chunk {
+    /// The line of the first heading. Its offset is 0.
+    base: usize,
+    /// The smallest level number in the chunk. A search for a level can skip the chunk.
+    top: u8,
+    /// In line order, and not empty after each change. A clone of the index shares the
+    /// entries until one of the two changes.
+    entries: Arc<Vec<Entry>>,
+}
+impl Chunk {
+    fn new(entries: Vec<Entry>) -> Self {
+        let mut chunk = Chunk { base: 0, top: 0, entries: Arc::new(entries) };
+        chunk.rebase();
+        chunk
+    }
+    fn last(&self) -> usize {
+        self.base + self.entries.last().map_or(0, |(offset, _)| *offset)
+    }
+    /// The position of the first entry at or after `line`.
+    fn find(&self, line: usize) -> usize {
+        self.entries.partition_point(|(offset, _)| self.base + offset < line)
+    }
+    /// Makes the first offset 0 again and finds the top level. The offsets must be in order.
+    fn rebase(&mut self) {
+        let first = self.entries.first().map_or(0, |(offset, _)| *offset);
+        if first != 0 {
+            self.base += first;
+            for (offset, _) in Arc::make_mut(&mut self.entries) {
+                *offset -= first;
+            }
+        }
+        self.top = self.entries.iter().map(|(_, (level, _))| *level).min().unwrap_or(u8::MAX);
+    }
+    /// Moves or drops headings. `map` gives the new line of a heading line, or None to drop
+    /// the heading. It must keep the order of the lines.
+    fn rewrite(&mut self, map: impl Fn(usize) -> Option<usize>) {
+        let base = self.base;
+        Arc::make_mut(&mut self.entries).retain_mut(|(offset, _)| match map(base + *offset) {
+            // The offset holds the line until `rebase` below.
+            Some(line) => {
+                *offset = line;
+                true
+            }
+            None => false,
+        });
+        self.base = 0;
+        self.rebase();
+    }
+}
+impl Headings {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// The level and name of the heading on `line`.
+    pub fn get(&self, line: usize) -> Option<(u8, &str)> {
+        self.first_from(line).filter(|(at, ..)| *at == line).map(|(_, level, name)| (level, name))
+    }
+    pub fn contains(&self, line: usize) -> bool {
+        self.get(line).is_some()
+    }
+    /// The line of the last heading.
+    pub fn last(&self) -> Option<usize> {
+        self.chunks.last().map(Chunk::last)
+    }
+    /// The first heading on or after `line`, as (line, level, name).
+    pub fn first_from(&self, line: usize) -> Option<(usize, u8, &str)> {
+        let chunk = self.chunks.get(self.chunks.partition_point(|c| c.last() < line))?;
+        // The chunk has a heading on or after `line`, so `find` gives an entry.
+        let (offset, (level, name)) = &chunk.entries[chunk.find(line)];
+        Some((chunk.base + offset, *level, name))
+    }
+    /// The last heading before `line`, as (line, level, name).
+    pub fn last_before(&self, line: usize) -> Option<(usize, u8, &str)> {
+        let index = self.chunks.partition_point(|c| c.base < line).checked_sub(1)?;
+        let chunk = &self.chunks[index];
+        // The first heading of the chunk is before `line`, so `find` is 1 or more.
+        let (offset, (level, name)) = &chunk.entries[chunk.find(line) - 1];
+        Some((chunk.base + offset, *level, name))
+    }
+    /// The line of the first heading after `line` with a level number of `level` or less.
+    /// A folded heading of that level hides the lines up to this heading.
+    pub fn next_up_to(&self, line: usize, level: u8) -> Option<usize> {
+        let after = line.saturating_add(1);
+        let index = self.chunks.partition_point(|c| c.last() < after);
+        self.chunks[index..].iter().filter(|c| c.top <= level).find_map(|chunk| {
+            chunk.entries[chunk.find(after)..]
+                .iter()
+                .find(|(_, (l, _))| *l <= level)
+                .map(|(offset, _)| chunk.base + offset)
+        })
+    }
+    /// All headings in line order, as in a map from line to (level, name).
+    pub fn iter(&self) -> impl Iterator<Item = (&usize, &(u8, String))> {
+        let lines = self.lines.get_or_init(|| self.entries().map(|(line, _)| line).collect());
+        lines.iter().zip(self.entries().map(|(_, heading)| heading))
+    }
+    fn entries(&self) -> impl Iterator<Item = (usize, &(u8, String))> {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.entries.iter().map(|(offset, heading)| (chunk.base + offset, heading)))
+    }
+    /// Sets or removes the heading on `line`.
+    fn set(&mut self, line: usize, heading: Option<(u8, String)>) {
+        self.lines.take();
+        // The first chunk with a heading on or after `line`.
+        let index = self.chunks.partition_point(|c| c.last() < line);
+        let Some(heading) = heading else {
+            let Some(chunk) = self.chunks.get_mut(index) else {
+                return;
+            };
+            let at = chunk.find(line);
+            if chunk.base + chunk.entries[at].0 != line {
+                return;
+            }
+            self.len -= 1;
+            Arc::make_mut(&mut chunk.entries).remove(at);
+            chunk.rebase();
+            self.tidy(index);
+            return;
+        };
+        if self.chunks.is_empty() {
+            self.chunks.push(Chunk::new(vec![(line, heading)]));
+            self.len = 1;
+            return;
+        }
+        // A heading between two chunks goes at the end of the first one.
+        let index = if index == self.chunks.len() || (index > 0 && line < self.chunks[index].base) {
+            index - 1
+        } else {
+            index
+        };
+        let chunk = &mut self.chunks[index];
+        if line < chunk.base {
+            let shift = chunk.base - line;
+            let entries = Arc::make_mut(&mut chunk.entries);
+            for (offset, _) in entries.iter_mut() {
+                *offset += shift;
+            }
+            entries.insert(0, (0, heading));
+            chunk.base = line;
+            self.len += 1;
+        } else {
+            let at = chunk.find(line);
+            let offset = line - chunk.base;
+            let entries = Arc::make_mut(&mut chunk.entries);
+            if entries.get(at).is_some_and(|(o, _)| *o == offset) {
+                entries[at].1 = heading;
+            } else {
+                entries.insert(at, (offset, heading));
+                self.len += 1;
+            }
+        }
+        chunk.rebase();
+        self.tidy(index);
+    }
+    /// Moves the headings on `at` and after down by `count` lines, for `count` new lines at `at`.
+    fn insert_lines(&mut self, at: usize, count: usize) {
+        self.lines.take();
+        let index = self.chunks.partition_point(|c| c.last() < at);
+        for chunk in &mut self.chunks[index..] {
+            if chunk.base >= at {
+                chunk.base += count;
+            } else {
+                chunk.rewrite(|line| Some(if line >= at { line + count } else { line }));
+            }
+        }
+    }
+    /// Removes the headings on the `count` lines from `at`, and moves the later ones up.
+    fn remove_lines(&mut self, at: usize, count: usize) {
+        self.lines.take();
+        let end = at + count;
+        let first = self.chunks.partition_point(|c| c.last() < at);
+        // The last chunk that lost some of its headings and still has others.
+        let mut last = first;
+        let mut index = first;
+        while let Some(chunk) = self.chunks.get_mut(index) {
+            if chunk.base >= end {
+                chunk.base -= count;
+            } else {
+                let before = chunk.entries.len();
+                chunk.rewrite(|line| match line {
+                    line if line < at => Some(line),
+                    line if line < end => None,
+                    line => Some(line - count),
+                });
+                self.len -= before - chunk.entries.len();
+                if chunk.entries.is_empty() {
+                    self.chunks.remove(index);
+                    continue;
+                }
+                last = index;
+            }
+            index += 1;
+        }
+        // Only the first and the last changed chunk can be small now. The later one goes
+        // first, so the index of the other one stays correct.
+        self.tidy(last);
+        if last != first {
+            self.tidy(first);
+        }
+    }
+    /// Keeps chunk `index` in a good size: it splits a large chunk, joins a small chunk to the
+    /// chunk before it, and removes an empty chunk.
+    fn tidy(&mut self, index: usize) {
+        let Some(chunk) = self.chunks.get_mut(index) else {
+            return;
+        };
+        let len = chunk.entries.len();
+        if len == 0 {
+            self.chunks.remove(index);
+        } else if len > 2 * CHUNK {
+            let base = chunk.base;
+            let tail: Vec<Entry> = Arc::make_mut(&mut chunk.entries)
+                .split_off(len / 2)
+                .into_iter()
+                .map(|(offset, heading)| (base + offset, heading))
+                .collect();
+            chunk.rebase();
+            self.chunks.insert(index + 1, Chunk::new(tail));
+        } else if index > 0 && len < CHUNK / 4 && self.chunks[index - 1].entries.len() + len <= 2 * CHUNK {
+            let chunk = self.chunks.remove(index);
+            let previous = &mut self.chunks[index - 1];
+            let shift = chunk.base - previous.base;
+            Arc::make_mut(&mut previous.entries)
+                .extend(chunk.entries.iter().map(|(offset, heading)| (offset + shift, heading.clone())));
+            previous.top = previous.top.min(chunk.top);
+        }
+    }
+}
+impl PartialEq for Headings {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.entries().eq(other.entries())
+    }
+}
+impl fmt::Debug for Headings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.entries()).finish()
+    }
+}
+
 /// Gives each change of a BlockIndex a number that no other index state has.
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Default)]
 pub struct BlockIndex {
     pub lines: im::Vector<BlockLine>,
-    pub headings: im::OrdMap<usize, (u8, String)>,
-    pub levels: [im::OrdMap<usize, String>; 6],
+    /// Always the same as the `heading` of each line in `lines`.
+    pub headings: Headings,
     /// Changes with every update, so a cache can see an index that arrives for a text
     /// revision that the cache already saw.
     generation: u64,
@@ -106,43 +371,26 @@ impl BlockIndex {
         let initial = self.lines.is_empty();
         let from = dirty.start.min(count.saturating_sub(1));
         let structural = count != self.lines.len();
-        if structural && !initial {
-            let delta = count as isize - self.lines.len() as isize;
-            self.headings = self
-                .headings
-                .iter()
-                .filter_map(|(&line, value)| {
-                    if line < from {
-                        Some((line, value.clone()))
-                    } else if delta < 0 && line < from + (-delta as usize) + 1 {
-                        None
-                    } else {
-                        Some(((line as isize + delta).max(0) as usize, value.clone()))
-                    }
-                })
-                .collect();
-            self.levels = std::array::from_fn(|i| {
-                self.headings
-                    .iter()
-                    .filter(|(_, (level, _))| *level as usize == i + 1)
-                    .map(|(&line, (_, name))| (line, name.clone()))
-                    .collect()
-            });
-        }
-        if self.lines.is_empty() {
+        if initial {
             self.lines = std::iter::repeat_n(BlockLine::default(), count).collect();
+            self.headings = Headings::default();
         } else if structural {
+            // The new lines go after the first changed line, and the removed lines are the
+            // ones after it. The headings move with the lines, so they stay the same as the
+            // `heading` of each line. The scan below then fills in the changed lines.
             let position = (from + 1).min(self.lines.len());
             if count > self.lines.len() {
                 let added = count - self.lines.len();
-                for _ in 0..added {
-                    self.lines.insert(position, BlockLine::default());
-                }
+                let tail = self.lines.split_off(position);
+                self.lines.extend(std::iter::repeat_n(BlockLine::default(), added));
+                self.lines.append(tail);
+                self.headings.insert_lines(position, added);
             } else {
                 let removed = self.lines.len() - count;
-                for _ in 0..removed {
-                    self.lines.remove(position.min(self.lines.len() - 1));
-                }
+                let start = position.min(self.lines.len() - removed);
+                let mut tail = self.lines.split_off(start);
+                self.lines.append(tail.split_off(removed));
+                self.headings.remove_lines(start, removed);
             }
         }
         let mut state = if from == 0 {
@@ -188,14 +436,8 @@ impl BlockIndex {
             if !initial && line >= dirty.end && self.lines.get(line) == Some(&entry) {
                 break;
             }
-            for level in &mut self.levels {
-                level.remove(&line);
-            }
-            if let Some(heading) = &entry.heading {
-                self.headings.insert(line, heading.clone());
-                self.levels[heading.0 as usize - 1].insert(line, heading.1.clone());
-            } else {
-                self.headings.remove(&line);
+            if self.lines[line].heading != entry.heading {
+                self.headings.set(line, entry.heading.clone());
             }
             self.lines.set(line, entry);
         }
@@ -979,7 +1221,7 @@ mod tests {
         let text = Rope::from_str("\u{FEFF}# Title\n# C#\n## Done ##\n");
         let mut index = BlockIndex::default();
         index.update(&text, 0);
-        let names: Vec<_> = index.headings.values().map(|h| h.1.as_str()).collect();
+        let names: Vec<_> = index.headings.iter().map(|(_, h)| h.1.as_str()).collect();
         assert_eq!(names, ["Title", "C#", "Done"]);
         let preview = present("\u{FEFF}# Title", 0, None, false, false);
         assert_eq!(preview.text, "Title");
@@ -1009,9 +1251,9 @@ mod tests {
     #[test]
     fn indented_hash_lines_are_not_headings_and_a_byte_order_mark_is_not_indentation() {
         let blocks = index("    # comment\n   # three\n\t# tab\n");
-        let names: Vec<_> = blocks.headings.values().map(|h| h.1.as_str()).collect();
+        let names: Vec<_> = blocks.headings.iter().map(|(_, h)| h.1.as_str()).collect();
         assert_eq!(names, ["three"]);
-        assert!(blocks.levels[0].values().eq(["three"].iter()));
+        assert_eq!(blocks.headings.get(1), Some((1, "three")));
         let blocks = index("\u{FEFF}   ```\ncode\n```\n# after\n");
         assert!(blocks.in_code(1) && !blocks.in_code(3));
         assert!(blocks.lines[3].heading.is_some());
@@ -1133,7 +1375,104 @@ mod tests {
             let fresh = index(&rope.to_string());
             assert_eq!(updated.lines, fresh.lines, "{text:?} edited at {start}..{end} with {inserted:?}");
             assert_eq!(updated.headings, fresh.headings, "{text:?} edited at {start}..{end} with {inserted:?}");
+            check_headings(&updated);
         }
+    }
+    /// Checks that the headings are the same as the `heading` of each line, that each query
+    /// gives the same answer as a search of the lines, and that the chunks are well formed.
+    fn check_headings(index: &BlockIndex) {
+        let expected: Vec<(usize, u8, &str)> = (0..index.lines.len())
+            .filter_map(|line| index.lines[line].heading.as_ref().map(|(level, name)| (line, *level, name.as_str())))
+            .collect();
+        let headings = &index.headings;
+        let found: Vec<_> = headings.iter().map(|(&line, (level, name))| (line, *level, name.as_str())).collect();
+        assert_eq!(found, expected);
+        assert_eq!(headings.len(), expected.len());
+        assert_eq!(headings.is_empty(), expected.is_empty());
+        assert_eq!(headings.last(), expected.last().map(|h| h.0));
+        for line in 0..=index.lines.len() {
+            assert_eq!(headings.first_from(line), expected.iter().find(|h| h.0 >= line).copied(), "first from {line}");
+            assert_eq!(headings.last_before(line), expected.iter().rev().find(|h| h.0 < line).copied(), "last before {line}");
+            assert_eq!(headings.get(line), expected.iter().find(|h| h.0 == line).map(|h| (h.1, h.2)));
+            for level in 1..=6 {
+                let next = expected.iter().find(|h| h.0 > line && h.1 <= level).map(|h| h.0);
+                assert_eq!(headings.next_up_to(line, level), next, "next up to H{level} after {line}");
+            }
+        }
+        let mut previous: Option<usize> = None;
+        for chunk in &headings.chunks {
+            assert!(!chunk.entries.is_empty() && chunk.entries.len() <= 2 * CHUNK);
+            assert_eq!(chunk.entries[0].0, 0);
+            assert!(chunk.entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            assert!(previous.is_none_or(|last| last < chunk.base));
+            assert_eq!(Some(chunk.top), chunk.entries.iter().map(|(_, (level, _))| *level).min());
+            previous = Some(chunk.last());
+        }
+        assert_eq!(headings.chunks.iter().map(|c| c.entries.len()).sum::<usize>(), headings.len());
+    }
+    #[test]
+    fn headings_stay_the_same_as_a_fresh_index_after_many_edits() {
+        // Large edits add and remove many headings at once, so chunks split, join and move.
+        let alphabet = ["# a\n", "## b\n", "### c\n", "###### f\n", "text\n", "\n", "```\n", "> ", "    ", "x"];
+        let mut seed = 7u64;
+        let mut next = |limit: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % limit.max(1)
+        };
+        let mut text = String::new();
+        for _ in 0..600 {
+            text.push_str(alphabet[next(alphabet.len())]);
+        }
+        let mut rope = Rope::from_str(&text);
+        let mut updated = index(&text);
+        let mut most_chunks = 0;
+        for step in 0..400 {
+            let start = next(rope.len_chars() + 1);
+            let length = match next(16) {
+                0 => next(rope.len_chars() + 1),
+                1 => next(1200),
+                _ => next(12),
+            };
+            let end = (start + length).min(rope.len_chars());
+            let pieces = if next(8) == 0 { next(400) } else { next(4) };
+            let inserted: String = (0..pieces).map(|_| alphabet[next(alphabet.len())]).collect();
+            // A clone made before the edit keeps its own headings.
+            let kept = updated.clone();
+            let kept_text = rope.to_string();
+            rope.remove(start..end);
+            rope.insert(start, &inserted);
+            let lines = rope.char_to_line(start)..rope.char_to_line(start + inserted.chars().count()) + 1;
+            updated.update_range(&rope, lines);
+            let fresh = index(&rope.to_string());
+            assert_eq!(updated.lines, fresh.lines, "step {step}");
+            assert_eq!(updated.headings, fresh.headings, "step {step}");
+            assert_eq!(kept.headings, index(&kept_text).headings, "step {step}");
+            if step % 20 == 0 {
+                check_headings(&updated);
+            }
+            most_chunks = most_chunks.max(updated.headings.chunks.len());
+        }
+        check_headings(&updated);
+        assert!(most_chunks > 2, "the test must cover more than two chunks");
+        // Headings that stop being headings one at a time leave no chunks.
+        let mut rope = Rope::from_str(&"# a\ntext\n".repeat(300));
+        let mut updated = index(&rope.to_string());
+        for line in (0..600).step_by(2) {
+            let start = rope.line_to_char(line);
+            rope.remove(start..start + 1);
+            rope.insert(start, "x");
+            updated.update_range(&rope, line..line + 1);
+            if line % 100 == 0 {
+                check_headings(&updated);
+            }
+        }
+        assert!(updated.headings.is_empty() && updated.headings.chunks.is_empty());
+        // Removing all lines at once leaves no chunks too.
+        let mut rope = Rope::from_str(&"# a\ntext\n".repeat(300));
+        let mut updated = index(&rope.to_string());
+        rope.remove(..);
+        updated.update_range(&rope, 0..1);
+        assert!(updated.headings.is_empty() && updated.headings.chunks.is_empty());
     }
     #[test]
     fn later_chunks_of_a_line_are_inline_text() {
@@ -1157,7 +1496,7 @@ mod tests {
     }
     #[test]
     fn fences_in_list_items_and_quotes_are_code() {
-        let names = |blocks: &BlockIndex| blocks.headings.values().map(|h| h.1.clone()).collect::<Vec<_>>();
+        let names = |blocks: &BlockIndex| blocks.headings.iter().map(|(_, h)| h.1.clone()).collect::<Vec<_>>();
         // A fence indented to the content of a list item.
         let list = index("- step\n    ```sh\n    # install\n\n    ```\n# after\n");
         assert_eq!((1..6).map(|l| list.in_code(l)).collect::<Vec<_>>(), [false, true, true, true, false]);
