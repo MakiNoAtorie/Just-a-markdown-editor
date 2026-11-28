@@ -695,23 +695,7 @@ impl App {
         };
         let mut settings = self.settings.clone();
         settings.font_size *= self.scale;
-        let highlights: Vec<(usize, usize)> = if find.is_some() {
-            self.overlay
-                .as_ref()
-                .filter(|o| !o.query.is_empty())
-                .map(|o| {
-                    o.rows
-                        .iter()
-                        .filter_map(|r| match &r.action {
-                            Action::Match(m) => Some((m.start, m.end)),
-                            _ => None,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let highlights = if find.is_some() { self.find_highlights() } else { Vec::new() };
         let tab = self.tabs.get_mut(&id).unwrap();
         tab.view.highlights = highlights;
         tab.view.layout(&tab.document, &tab.blocks, &settings, &mut self.fonts, editor_rect);

@@ -155,20 +155,73 @@ fn fold(text: &str, case: bool) -> std::borrow::Cow<'_, str> {
         text.to_ascii_lowercase().into()
     }
 }
-pub fn replace_all(text: &str, query: &str, with: &str, case: bool) -> String {
+/// The part of a text that Replace All changes.
+pub struct Replacement {
+    /// Chars of the old text, from the start of the first match to the end of the last match.
+    pub range: std::ops::Range<usize>,
+    /// The new text for `range`.
+    pub text: ropey::Rope,
+    /// Number of replaced matches.
+    pub count: usize,
+    /// The caret positions given to `replace_all`, moved to the same places in the new text.
+    pub carets: [usize; 2],
+}
+/// Replaces every match of `query` with `with`. Only the changed part is returned, so the
+/// rest of the document and its undo history stay small. `None` when nothing matches.
+/// `carets` are char positions; a caret inside a match goes to the end of its replacement.
+pub fn replace_all(
+    text: &str,
+    query: &str,
+    with: &str,
+    case: bool,
+    carets: [usize; 2],
+) -> Option<Replacement> {
     if query.is_empty() {
-        return text.to_owned();
+        return None;
     }
     let (haystack, needle) = (fold(text, case), fold(query, case));
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
+    let (query_chars, with_chars) = (query.chars().count(), with.chars().count());
+    let mut out = String::new();
+    let mut moved: [Option<usize>; 2] = [None; 2];
+    let mut first = 0;
+    let mut count = 0;
+    // `last` is the byte after the previous match. `old` and `new` are the char positions
+    // of that byte in the old text and in the new text.
+    let (mut last, mut old, mut new) = (0, 0, 0);
     for (start, _) in haystack.match_indices(needle.as_ref()) {
-        out.push_str(&text[last..start]);
+        let gap = &text[last..start];
+        let gap_chars = gap.chars().count();
+        let start_char = old + gap_chars;
+        if count == 0 {
+            first = start_char;
+        } else {
+            out.push_str(gap);
+        }
+        for (caret, moved) in carets.iter().zip(&mut moved) {
+            if moved.is_none() && *caret < start_char + query_chars {
+                *moved = Some(if *caret <= start_char {
+                    new + (caret - old)
+                } else {
+                    new + gap_chars + with_chars
+                });
+            }
+        }
         out.push_str(with);
         last = start + needle.len();
+        old = start_char + query_chars;
+        new += gap_chars + with_chars;
+        count += 1;
     }
-    out.push_str(&text[last..]);
-    out
+    if count == 0 {
+        return None;
+    }
+    let carets = [0, 1].map(|i| moved[i].unwrap_or_else(|| new + (carets[i] - old)));
+    Some(Replacement {
+        range: first..old,
+        text: ropey::Rope::from_str(&out),
+        count,
+        carets,
+    })
 }
 /// Most matches the find bar lists and highlights in one file.
 pub const FIND_LIMIT: usize = 100_000;
@@ -246,8 +299,29 @@ mod tests {
         let text = ropey::Rope::from_str("Hello é hello HELLO");
         assert_eq!(find(&text, "hello", false, 10).len(), 3);
         assert_eq!(find(&text, "hello", true, 10).len(), 1);
-        assert_eq!(replace_all("Hello é hello", "hello", "x", false), "x é x");
-        assert_eq!(replace_all("Hello é hello", "hello", "x", true), "Hello é x");
+        let all = replace_all("Hello é hello", "hello", "x", false, [0, 0]).unwrap();
+        assert_eq!((all.range, all.text.to_string(), all.count), (0..13, "x é x".into(), 2));
+        let one = replace_all("Hello é hello", "hello", "x", true, [0, 0]).unwrap();
+        assert_eq!((one.range, one.text.to_string(), one.count), (8..13, "x".into(), 1));
+    }
+    #[test]
+    fn replace_all_changes_only_the_matched_part_and_keeps_carets() {
+        assert!(replace_all("nothing here", "foo", "bar", false, [3, 3]).is_none());
+        assert!(replace_all("text", "", "bar", false, [0, 0]).is_none());
+        // Before, inside, after a match, and at the end of the text.
+        let text = "é foo é foo é";
+        let r = replace_all(text, "foo", "barbaz", true, [1, 3]).unwrap();
+        assert_eq!((r.range.clone(), r.text.to_string(), r.count), (2..11, "barbaz é barbaz".into(), 2));
+        assert_eq!(r.carets, [1, 8]);
+        let r = replace_all(text, "foo", "barbaz", true, [6, 13]).unwrap();
+        assert_eq!(r.carets, [9, 19]);
+        let mut rebuilt = ropey::Rope::from_str(text);
+        rebuilt.remove(r.range.clone());
+        rebuilt.insert(r.range.start, &r.text.to_string());
+        assert_eq!(rebuilt.to_string(), "é barbaz é barbaz é");
+        // A shorter replacement moves later carets back.
+        let r = replace_all("aaXXbbXXcc", "xx", "", false, [5, 10]).unwrap();
+        assert_eq!((r.range, r.text.to_string(), r.carets), (2..8, "bb".into(), [3, 6]));
     }
     #[test]
     fn find_does_not_report_overlapping_matches_at_chunk_edges() {
