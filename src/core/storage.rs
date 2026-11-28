@@ -244,15 +244,21 @@ impl LocalStorage {
     pub fn create(&self, path: &Path, folder: bool) -> io::Result<()> {
         check_name(path)?;
         let target = self.resolve(path)?;
-        if folder {
+        let created = if folder {
             fs::create_dir(target)
         } else {
             OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .open(target)?
-                .sync_all()
-        }
+                .open(target)
+                .and_then(|file| file.sync_all())
+        };
+        created.map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => {
+                io::Error::new(io::ErrorKind::AlreadyExists, "A file or folder with that name already exists")
+            }
+            _ => error,
+        })
     }
     pub fn write_checked(&self, path: &Path, text: &Rope, expected: &Rope) -> io::Result<Option<Rope>> {
         let disk = match self.read_complete(path) {
@@ -426,7 +432,9 @@ mod tests {
             .unwrap();
         assert_eq!(conflict.unwrap().to_string(), data);
         assert_eq!(fs::read_to_string(root.join("test.md")).unwrap(), data);
-        assert!(store.create(Path::new("test.md"), false).is_err());
+        let exists = store.create(Path::new("test.md"), false).unwrap_err();
+        assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(exists.to_string(), "A file or folder with that name already exists");
         let entries = store.list(Path::new(".")).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, Path::new("test.md"));

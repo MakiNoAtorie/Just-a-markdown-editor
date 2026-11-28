@@ -68,7 +68,8 @@ pub enum UserEvent {
     Rows(u64, Vec<Row>),
     /// Settings, session, and the settings.toml error if the file was rejected.
     Config(Settings, Option<Session>, Option<String>),
-    Operation(u64, FileOp, Result<(), String>),
+    /// Workspace generation, the operation, and its result.
+    Operation(u64, Work, Result<(), String>),
     Error(String),
     /// True for the final write before quit.
     SessionSaved(bool, Result<(), String>),
@@ -137,11 +138,6 @@ pub enum FileOp {
     Delete(PathBuf),
 }
 impl FileOp {
-    /// True for the operations that move or remove existing files. While one runs, the
-    /// files that it touches must not be saved or checked.
-    fn changes_existing(&self) -> bool {
-        matches!(self, FileOp::Rename(..) | FileOp::Delete(_))
-    }
     /// True when `path` is a file or folder that this running operation touches.
     fn touches(&self, path: &Path) -> bool {
         match self {
@@ -158,6 +154,53 @@ impl FileOp {
             FileOp::Rename(old, new) => Some(if succeeded { new } else { old }),
             FileOp::Delete(target) => (!succeeded).then_some(target.as_path()),
             FileOp::Create(_) | FileOp::CreateFolder(_) => None,
+        }
+    }
+}
+/// A file operation that runs on a thread, with the folder that it works in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Work {
+    /// The workspace, or the folder of a tab outside the workspace.
+    root: PathBuf,
+    operation: FileOp,
+    /// The tab whose note title started the operation. A title rename does not select the
+    /// file in the tree, and a title create puts its file in this tab.
+    title: Option<u64>,
+}
+impl Work {
+    /// True when this running operation holds the file of `tab`: a rename or delete of it,
+    /// in the same folder, or the create of the file for the title of the untitled `tab`.
+    /// Saves of the tab wait, because they would write the old file or no file.
+    fn holds(&self, tab: &Tab) -> bool {
+        match &tab.path {
+            Some(path) => tab.root.as_ref() == Some(&self.root) && self.operation.touches(path),
+            None => self.title == Some(tab.id) && matches!(self.operation, FileOp::Create(_)),
+        }
+    }
+    /// The path that `tab` gets when this operation is done: the new path of a renamed
+    /// file, or the file that a title create makes for the untitled `tab`.
+    fn new_path(&self, tab: &Tab) -> Option<&Path> {
+        match (&self.operation, &tab.path) {
+            (FileOp::Rename(from, to), Some(path)) if tab.root.as_ref() == Some(&self.root) && path == from => {
+                Some(to)
+            }
+            (FileOp::Create(path), None) if self.title == Some(tab.id) => Some(path),
+            _ => None,
+        }
+    }
+}
+/// The path of `path` after `from` was renamed to `to`, or None when the rename does not
+/// move it. `from` can be the file itself or a folder above it.
+fn moved_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
+}
+/// Moves the Reopen closed tab entries of folder `root` with a rename that worked, so that
+/// a tab closed while its file was renamed opens the file under the new name.
+fn move_closed(closed: &mut [SessionTab], root: &Path, from: &Path, to: &Path) {
+    for entry in closed.iter_mut().filter(|entry| entry.root.as_deref() == Some(root)) {
+        if let Some(path) = moved_path(&entry.path, from, to) {
+            entry.path = path;
         }
     }
 }
@@ -330,14 +373,13 @@ pub struct App {
     flow_dialog: bool,
     /// Outside-workspace tabs whose file changed, checked once the events stop.
     tab_changes: Option<TabChanges>,
-    /// Renames and deletes that still run. Saves of the affected tabs wait, because they
-    /// would write the old file again, and the watcher checks skip these files.
-    running: Vec<FileOp>,
-    /// Tabs whose save waits for a running rename or delete.
+    /// File operations that still run, also those of an older workspace. Saves of the tabs
+    /// that they hold wait (see `Work::holds`), and the watcher checks skip these files.
+    running: Vec<Work>,
+    /// Tabs whose save waits for a running file operation.
     waiting_saves: BTreeSet<u64>,
     /// File operation, save and export threads that did not send their result yet, also
-    /// those of an older workspace, whose results `running` no longer holds, and the saves of
-    /// closed tabs. Quit waits for them.
+    /// the saves of closed tabs. Quit waits for them.
     write_threads: usize,
     /// Quit waits for running file operations, exports and saves. Holds the text version of
     /// each tab when Quit was chosen, so that edits made while it waits are not lost (see
@@ -768,6 +810,55 @@ mod helper_tests {
         assert!(!FileOp::CreateFolder("a".into()).touches(Path::new("a")));
     }
     #[test]
+    fn running_work_holds_only_the_tabs_of_its_folder() {
+        let tab = |id, root: &str, path: &str| {
+            let mut tab = Tab::new(id);
+            tab.root = Some(root.into());
+            tab.path = Some(path.into());
+            tab
+        };
+        // A tab outside the workspace and a workspace tab with the same relative path.
+        let outside = tab(1, "/outside", "a.md");
+        let inside = tab(2, "/workspace", "a.md");
+        let rename = |root: &str, title| Work {
+            root: root.into(),
+            operation: FileOp::Rename("a.md".into(), "b.md".into()),
+            title,
+        };
+        let outside_rename = rename("/outside", Some(1));
+        assert!(outside_rename.holds(&outside));
+        assert!(!outside_rename.holds(&inside));
+        assert_eq!(outside_rename.new_path(&outside), Some(Path::new("b.md")));
+        assert_eq!(outside_rename.new_path(&inside), None);
+        let workspace_rename = rename("/workspace", None);
+        assert!(workspace_rename.holds(&inside));
+        assert!(!workspace_rename.holds(&outside));
+        assert_eq!(workspace_rename.new_path(&outside), None);
+        // A tab without a root is never held by a rename.
+        let mut loose = tab(3, "/workspace", "a.md");
+        loose.root = None;
+        assert!(!workspace_rename.holds(&loose));
+    }
+    #[test]
+    fn reopen_closed_tab_follows_a_rename_that_worked() {
+        let entry = |root: &str, path: &str| SessionTab { root: Some(root.into()), path: path.into(), cursor: 3, top: 0 };
+        let mut closed = vec![
+            entry("/w", "old.md"),
+            entry("/w", "folder/a.md"),
+            entry("/other", "old.md"),
+            entry("/w", "older.md"),
+        ];
+        move_closed(&mut closed, Path::new("/w"), Path::new("old.md"), Path::new("new.md"));
+        move_closed(&mut closed, Path::new("/w"), Path::new("folder"), Path::new("renamed"));
+        let paths: Vec<_> = closed.iter().map(|entry| entry.path.to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(paths, ["new.md", "renamed/a.md", "old.md", "older.md"]);
+        assert!(closed.iter().all(|entry| entry.cursor == 3));
+        // The file itself moves without a separator at the end.
+        let moved = moved_path(Path::new("a.md"), Path::new("a.md"), Path::new("b.md")).unwrap();
+        assert_eq!(moved.as_os_str(), "b.md");
+        assert_eq!(moved_path(Path::new("ab.md"), Path::new("a"), Path::new("b")), None);
+    }
+    #[test]
     fn tabs_move_to_the_new_path_only_after_a_rename_that_worked() {
         let rename = FileOp::Rename("a".into(), "b".into());
         assert_eq!(rename.tabs_path(true), Some(Path::new("b")));
@@ -776,8 +867,6 @@ mod helper_tests {
         assert_eq!(delete.tabs_path(true), None);
         assert_eq!(delete.tabs_path(false), Some(Path::new("a")));
         assert_eq!(FileOp::Create("a".into()).tabs_path(true), None);
-        assert!(rename.changes_existing() && delete.changes_existing());
-        assert!(!FileOp::CreateFolder("a".into()).changes_existing());
     }
     #[test]
     fn tab_changes_wait_for_quiet_but_not_forever() {
@@ -1042,7 +1131,10 @@ impl App {
             Choose::Save(id) => {
                 let tab = self.tabs.get(&id);
                 let name = tab.map_or_else(|| "Untitled.md".into(), Tab::name);
-                let line = tab.filter(|t| t.path.is_none()).map(|t| first_line(&t.document.text));
+                // A name from the note title wins over the first line of the text.
+                let line = tab
+                    .filter(|t| t.path.is_none() && t.suggested_name.is_none())
+                    .map(|t| first_line(&t.document.text));
                 Some(save_dialog_text(&name, line.as_deref()))
             }
             _ => None,
@@ -1074,8 +1166,8 @@ impl App {
         }
     }
     fn set_workspace(&mut self, root: PathBuf) {
-        // The result of a running rename or delete is for the old workspace and is ignored.
-        self.running.clear();
+        // A running rename or delete of the old workspace stays in `running` until its result
+        // comes: it holds the files of that folder only (see `Work::holds`).
         self.run_waiting_saves();
         // Older sessions can hold the same folder with a \\?\ prefix.
         let plain = platform::plain_path(&root);
@@ -1377,7 +1469,8 @@ impl App {
         let reuse = self.active_id().filter(|id| {
             self.tabs
                 .get(id)
-                .is_some_and(|t| t.path.is_none() && t.document.text.len_chars() == 0)
+                // A tab with a name from its title can be creating its file.
+                .is_some_and(|t| t.path.is_none() && t.suggested_name.is_none() && t.document.text.len_chars() == 0)
         });
         let id = reuse.unwrap_or_else(|| self.new_tab(self.active_pane));
         let mut tab = Tab::new(id);
@@ -1529,7 +1622,7 @@ impl App {
         });
     }
     fn clear_tabs(&mut self) {
-        self.title_edit = None;
+        self.commit_title(false);
         for &id in self.tabs.keys() {
             self.forget_scan(id);
         }
@@ -1545,15 +1638,9 @@ impl App {
         self.active_pane = pane;
         self.new_tab(pane);
     }
-    /// True when tab `id` shows a file or folder that a running rename or delete touches.
+    /// True when a running file operation holds the file of tab `id` (see `Work::holds`).
     fn in_operation(&self, id: u64) -> bool {
-        let Some(tab) = self.tabs.get(&id).filter(|tab| tab.root == self.root) else {
-            return false;
-        };
-        let Some(path) = &tab.path else {
-            return false;
-        };
-        self.running.iter().any(|operation| operation.touches(path))
+        self.tabs.get(&id).is_some_and(|tab| self.running.iter().any(|work| work.holds(tab)))
     }
     /// True when a tab under `path` has unsaved edits or a running save.
     fn unsaved_under(&self, path: &Path) -> bool {
@@ -1571,14 +1658,16 @@ impl App {
         }
     }
     fn save(&mut self, id: u64, save_as: bool) {
-        // Save as writes to the chosen path, so its dialog can open while the operation runs.
-        if !save_as && self.in_operation(id) {
+        // Save as writes to the chosen path, so its dialog can open while a rename or delete
+        // runs. An untitled tab whose title creates its file saves to that file instead.
+        let untitled = self.tabs.get(&id).is_some_and(|tab| tab.path.is_none());
+        if (!save_as || untitled) && self.in_operation(id) {
             // A save now would write the old file again. The `Operation` event saves the tab.
             self.waiting_saves.insert(id);
             if let Some(tab) = self.tabs.get_mut(&id) {
                 tab.edited = None;
             }
-            self.status = "The file is saved when the rename or delete is done.".into();
+            self.status = "The file is saved when the file operation is done.".into();
             return;
         }
         let Some(tab) = self.tabs.get_mut(&id) else {
@@ -2008,25 +2097,24 @@ impl App {
             tab.view.clear_cache();
         }
     }
+    /// Runs a file operation of the tree or a dialog in the workspace.
     fn operation(&mut self, operation: FileOp) {
-        let Some(storage) = self.storage.clone() else {
+        let (Some(storage), Some(root)) = (self.storage.clone(), self.root.clone()) else {
             self.status = "Open a workspace folder first.".into();
             return;
         };
-        if operation.changes_existing() {
-            // Edits made while the operation runs are saved when it is done.
-            self.running.push(operation.clone());
-        }
-        self.spawn_operation(storage, self.generation, operation);
+        self.spawn_operation(storage, self.generation, Work { root, operation, title: None });
     }
-    /// Runs a file operation on a thread. It sends `Operation` with `generation` when done.
-    fn spawn_operation(&mut self, storage: Arc<LocalStorage>, generation: u64, operation: FileOp) {
+    /// Runs a file operation on a thread. It stays in `running` until it sends `Operation`
+    /// with `generation`. Edits made while it runs are saved when it is done.
+    fn spawn_operation(&mut self, storage: Arc<LocalStorage>, generation: u64, work: Work) {
+        self.running.push(work.clone());
         let proxy = self.proxy.clone();
         self.write_threads += 1;
         std::thread::spawn(move || {
             // The event must come also after a panic: saves and a quit wait for it.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                match &operation {
+                match &work.operation {
                     FileOp::Create(path) => storage.create(path, false),
                     FileOp::CreateFolder(path) => storage.create(path, true),
                     FileOp::Rename(from, to) => storage.rename(from, to),
@@ -2035,8 +2123,120 @@ impl App {
                 .map_err(|e| e.to_string())
             }))
             .unwrap_or_else(|_| Err("The file operation stopped because of an error.".into()));
-            let _ = proxy.send_event(UserEvent::Operation(generation, operation, result));
+            let _ = proxy.send_event(UserEvent::Operation(generation, work, result));
         });
+    }
+    /// The result of a file operation. Tabs of its folder move to the new path, also when
+    /// the workspace changed while it ran. The tree and the index change only for an
+    /// operation of the open workspace.
+    fn operation_done(&mut self, generation: u64, work: Work, result: Result<(), String>) {
+        if let Some(index) = self.running.iter().position(|running| *running == work) {
+            self.running.remove(index);
+        }
+        let current = generation == self.generation && self.root.as_ref() == Some(&work.root);
+        let succeeded = result.is_ok();
+        match result {
+            Ok(()) => match &work.operation {
+                FileOp::Create(path) => match work.title {
+                    Some(id) => self.title_created(id, work.root.clone(), path.clone()),
+                    None if current => {
+                        self.open_relative(path.clone(), None);
+                    }
+                    None => {}
+                },
+                FileOp::CreateFolder(path) => {
+                    if current {
+                        self.tree_selected = Some(path.clone());
+                    }
+                }
+                FileOp::Rename(from, to) => {
+                    let mut moved = Vec::new();
+                    for tab in self.tabs.values_mut().filter(|tab| tab.root.as_ref() == Some(&work.root)) {
+                        if let Some(path) = tab.path.as_deref().and_then(|path| moved_path(path, from, to)) {
+                            tab.path = Some(path);
+                            moved.push(tab.id);
+                        }
+                    }
+                    move_closed(&mut self.closed, &work.root, from, to);
+                    if current {
+                        // A title rename keeps the tree selection on the same file.
+                        self.tree_selected = match work.title {
+                            None => Some(to.clone()),
+                            Some(_) => self.tree_selected.take().map(|selected| {
+                                moved_path(&selected, from, to).unwrap_or(selected)
+                            }),
+                        };
+                    }
+                    // A tab outside the workspace watches its own file, which has a new name.
+                    for id in moved {
+                        self.watch_tab(id);
+                    }
+                }
+                FileOp::Delete(path) => {
+                    if current {
+                        // A tab with edits from while the delete ran stays open. Its waiting
+                        // save writes the file again, like for a file that was deleted
+                        // outside the app, so the edits are kept.
+                        let ids: Vec<_> = self
+                            .tabs
+                            .iter()
+                            .filter(|(_, t)| {
+                                t.root == self.root
+                                    && t.path.as_ref().is_some_and(|p| p.starts_with(path))
+                                    && !t.document.dirty()
+                            })
+                            .map(|(id, _)| *id)
+                            .collect();
+                        for id in ids {
+                            self.close_tab(id, true);
+                        }
+                        self.tree_selected = None;
+                    }
+                }
+            },
+            Err(error) => {
+                // The result of an older workspace is not shown, but that of a title is: the
+                // title shows the old name again.
+                if let (Some(id), FileOp::Create(path)) = (work.title, &work.operation) {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.status = format!("Cannot create {name}: {error}");
+                    // The tab stays untitled. A Close, Quit or Change workspace that waits
+                    // for its save asks for a file name with Save as.
+                    if self.after_save.is_some() && self.waiting_saves.remove(&id) {
+                        self.save_next_untitled();
+                    }
+                } else if work.title.is_some() {
+                    self.status = format!("Not renamed: {error}");
+                } else if current {
+                    self.status = error;
+                }
+            }
+        }
+        if succeeded && current {
+            let folders: Vec<_> = self.expanded.iter().cloned().collect();
+            for folder in folders {
+                self.list(folder);
+            }
+            self.index_files();
+        }
+        // After the tab paths changed, or after a failed operation with the old paths.
+        self.run_waiting_saves();
+        // Watcher events were skipped while the operation ran: check once now.
+        if let Some(path) = work.operation.tabs_path(succeeded) {
+            let ids: Vec<_> = self
+                .tabs
+                .iter()
+                .filter(|(_, t)| {
+                    t.root.as_ref() == Some(&work.root) && t.path.as_ref().is_some_and(|p| p.starts_with(path))
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                self.check_external(id);
+            }
+        }
+        self.title();
+        self.redraw();
     }
     fn activate_row(&mut self, row: Row) {
         match row.action {
@@ -2654,7 +2854,8 @@ impl App {
         };
         let kind = overlay.kind.clone();
         if overlay.docked() && !overlay.focused {
-            if matches!(key, Key::Named(NamedKey::Escape)) {
+            // When the note title has the keys, Esc puts its old name back instead.
+            if matches!(key, Key::Named(NamedKey::Escape)) && self.title_edit.is_none() {
                 self.close_overlay();
                 return true;
             }
@@ -3926,6 +4127,20 @@ impl App {
         self.status = format!("Can't open this link: {url}");
         true
     }
+    /// Counts quick clicks at about the same place: 1, 2 for a double click, 3 for a triple
+    /// click, then 1 again.
+    fn click_count(&mut self, x: f64, y: f64) -> u8 {
+        let now = Instant::now();
+        let (last, at, count) = self.clicks;
+        let near = (at.x - x).abs() + (at.y - y).abs() < 8.;
+        let count = if near && now.duration_since(last) < Duration::from_millis(450) {
+            count % 3 + 1
+        } else {
+            1
+        };
+        self.clicks = (now, PhysicalPosition::new(x, y), count);
+        count
+    }
     fn editor_click(&mut self, x: f64, y: f64) {
         if !self.over_editor(x, y) {
             return;
@@ -3936,15 +4151,7 @@ impl App {
         let Some(id) = self.active_id() else {
             return;
         };
-        let now = Instant::now();
-        let (last, at, count) = self.clicks;
-        let near = (at.x - x).abs() + (at.y - y).abs() < 8.;
-        let count = if near && now.duration_since(last) < Duration::from_millis(450) {
-            count % 3 + 1
-        } else {
-            1
-        };
-        self.clicks = (now, self.mouse, count);
+        let count = self.click_count(x, y);
         let shift = self.modifiers.shift_key();
         let Some(tab) = self.tabs.get_mut(&id) else {
             return;
@@ -4115,7 +4322,7 @@ impl App {
             }
             Some(Hit::Title(id, text_x, first)) => {
                 if button == MouseButton::Left {
-                    self.title_click(id, text_x, first, x);
+                    self.title_click(id, text_x, first, x, y);
                 }
             }
             None => self.editor_click(x, y),
@@ -4464,7 +4671,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(rename) = self.pending_renames.remove(&id) {
                     let moved = self.tabs.get(&id).is_some_and(|tab| tab.path.as_ref() != Some(&rename.from));
                     if !moved {
-                        self.start_rename(rename);
+                        self.start_rename(id, rename);
                     }
                 }
                 if let Some(tab) = self.tabs.get_mut(&id) {
@@ -4716,83 +4923,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            UserEvent::Operation(generation, operation, result)
-                if generation == self.generation =>
-            {
-                let done = operation.clone();
-                let succeeded = result.is_ok();
-                match result {
-                    Ok(()) => {
-                        match operation {
-                            FileOp::Create(path) => {
-                                self.open_relative(path, None);
-                            }
-                            FileOp::CreateFolder(path) => {
-                                self.tree_selected = Some(path);
-                            }
-                            FileOp::Rename(from, to) => {
-                                for tab in
-                                    self.tabs.values_mut().filter(|tab| tab.root == self.root)
-                                {
-                                    if let Some(rest) =
-                                        tab.path.as_ref().and_then(|p| p.strip_prefix(&from).ok())
-                                    {
-                                        tab.path = Some(to.join(rest));
-                                    }
-                                }
-                                self.tree_selected = Some(to);
-                            }
-                            FileOp::Delete(path) => {
-                                // A tab with edits from while the delete ran stays open. Its
-                                // waiting save writes the file again, like for a file that
-                                // was deleted outside the app, so the edits are kept.
-                                let ids: Vec<_> = self
-                                    .tabs
-                                    .iter()
-                                    .filter(|(_, t)| {
-                                        t.root == self.root
-                                            && t.path.as_ref().is_some_and(|p| p.starts_with(&path))
-                                            && !t.document.dirty()
-                                    })
-                                    .map(|(id, _)| *id)
-                                    .collect();
-                                for id in ids {
-                                    self.close_tab(id, true);
-                                }
-                                self.tree_selected = None;
-                            }
-                        }
-                        let folders: Vec<_> = self.expanded.iter().cloned().collect();
-                        for folder in folders {
-                            self.list(folder);
-                        }
-                        self.index_files();
-                    }
-                    Err(error) => self.status = error,
-                }
-                if done.changes_existing() {
-                    // After the tab paths changed, or after a failed operation with the old paths.
-                    if let Some(index) = self.running.iter().position(|running| *running == done) {
-                        self.running.remove(index);
-                    }
-                    self.run_waiting_saves();
-                    // Watcher events were skipped while the operation ran: check once now.
-                    if let Some(path) = done.tabs_path(succeeded) {
-                        let ids: Vec<_> = self
-                            .tabs
-                            .iter()
-                            .filter(|(_, t)| {
-                                t.root == self.root
-                                    && t.path.as_ref().is_some_and(|p| p.starts_with(path))
-                            })
-                            .map(|(id, _)| *id)
-                            .collect();
-                        for id in ids {
-                            self.check_external(id);
-                        }
-                    }
-                }
-            }
+            UserEvent::Operation(generation, work, result) => self.operation_done(generation, work, result),
             UserEvent::SessionSaved(closing, result) => match result {
                 Ok(()) if closing => event_loop.exit(),
                 // Writing works again, so a later failed quit warns again.
@@ -5265,6 +5396,9 @@ mod tests {
         phase: u8,
         first: u64,
         second: u64,
+        /// Untitled tabs that get their file from the note title.
+        fresh: u64,
+        twin: u64,
         /// `SessionSaved` events seen, and the count that phase 7 waits for.
         sessions_saved: u64,
         wait_for_sessions: u64,
@@ -5565,7 +5699,115 @@ mod tests {
                 {
                     let disk = std::fs::read_to_string(self.folder.path().join("Final.md")).unwrap();
                     assert!(disk.starts_with("yx# Second"), "{disk}");
+                    // Title renames keep the tree selection of the Rename dialog in phase 11.
+                    assert_eq!(self.app.tree_selected.as_deref(), Some(Path::new("renamed.md")));
                     assert!(!self.folder.path().join("Titled note.md").exists());
+                    // The title of an untitled tab makes its file in the workspace, and the
+                    // tab gets the file. A save asked for meanwhile waits for the create.
+                    self.app.tree_selected = None;
+                    let fresh = self.app.new_tab(self.app.active_pane);
+                    assert!(self.app.title_editable(fresh));
+                    self.app.tabs.get_mut(&fresh).unwrap().document.insert("fresh text");
+                    self.app.edited(fresh);
+                    self.app.begin_title(fresh);
+                    assert_eq!(self.app.title_edit.as_ref().unwrap().input.text, "");
+                    self.app.key(Key::Character("F".into()), "f".into(), Some("Fresh note"));
+                    assert_eq!(self.app.shown_name(&self.app.tabs[&fresh]), "Fresh note.md");
+                    self.app.key(Key::Named(NamedKey::Enter), "enter".into(), None);
+                    assert!(self.app.title_edit.is_none());
+                    assert!(self.app.in_operation(fresh));
+                    assert_eq!(self.app.shown_title(fresh), "Fresh note");
+                    self.app.save(fresh, false);
+                    assert!(self.app.waiting_saves.contains(&fresh));
+                    self.fresh = fresh;
+                    self.phase = 16;
+                }
+                16 if self.app.tabs[&self.fresh].path.as_deref() == Some(Path::new("Fresh note.md"))
+                    && !self.app.tabs[&self.fresh].saving
+                    && !self.app.tabs[&self.fresh].document.dirty() =>
+                {
+                    let disk = std::fs::read_to_string(self.folder.path().join("Fresh note.md")).unwrap();
+                    assert_eq!(disk, "fresh text");
+                    assert_eq!(self.app.tabs[&self.fresh].root, self.app.root);
+                    // Scrolling the title out of view ends the edit.
+                    let fresh = self.fresh;
+                    self.app.begin_title(fresh);
+                    self.app.tabs.get_mut(&fresh).unwrap().view.top = 1;
+                    self.app.title_follow_focus();
+                    assert!(self.app.title_edit.is_none());
+                    self.app.tabs.get_mut(&fresh).unwrap().view.top = 0;
+                    // Esc goes to the title, not to the find bar without focus.
+                    self.app.show(Kind::Find);
+                    self.app.overlay.as_mut().unwrap().focused = false;
+                    self.app.begin_title(fresh);
+                    self.app.title_type("Other");
+                    self.app.key(Key::Named(NamedKey::Escape), "escape".into(), None);
+                    assert!(self.app.title_edit.is_none());
+                    assert!(self.app.overlay.is_some());
+                    assert_eq!(self.app.shown_title(fresh), "Fresh note");
+                    self.app.overlay = None;
+                    // A second untitled tab with the same name does not replace the file. A
+                    // focus loss also creates the file.
+                    let twin = self.app.new_tab(self.app.active_pane);
+                    self.app.begin_title(twin);
+                    self.app.title_type("Fresh note");
+                    self.app.commit_title(false);
+                    self.twin = twin;
+                    self.phase = 17;
+                }
+                17 if !self.app.in_operation(self.twin) && self.app.status.starts_with("Cannot create Fresh note.md") => {
+                    let (fresh, twin, first) = (self.fresh, self.twin, self.first);
+                    assert_eq!(self.app.tabs[&twin].path, None);
+                    assert_eq!(self.app.shown_title(twin), "Fresh note");
+                    let disk = std::fs::read_to_string(self.folder.path().join("Fresh note.md")).unwrap();
+                    assert_eq!(disk, "fresh text");
+                    self.app.close_tab(twin, true);
+                    self.app.close_tab(fresh, true);
+                    // The title renames a file outside the workspace in its own folder. It
+                    // does not hold workspace tabs or move the tree selection.
+                    self.app.activate_tab(first);
+                    let tab = self.app.tabs.get_mut(&first).unwrap();
+                    tab.document.select(0, false);
+                    tab.view.top = 0;
+                    self.app.tree_selected = Some("renamed.md".into());
+                    assert!(self.app.title_editable(first));
+                    self.app.begin_title(first);
+                    self.app.command(Command::SelectAll);
+                    self.app.title_type("Outside title");
+                    self.app.key(Key::Named(NamedKey::Enter), "enter".into(), None);
+                    assert!(self.app.in_operation(first));
+                    assert!(!self.app.in_operation(self.second));
+                    // A tab closed while its rename runs reopens with the new name.
+                    self.app.close_tab(first, true);
+                    self.phase = 18;
+                }
+                18 if self.app.closed.last().is_some_and(|c| c.path == Path::new("Outside title.md")) => {
+                    assert!(self.outside.path().join("Outside title.md").exists());
+                    assert!(!self.outside.path().join("first.md").exists());
+                    assert_eq!(self.app.tree_selected.as_deref(), Some(Path::new("renamed.md")));
+                    self.app.command(Command::Reopen);
+                    let reopened = self.app.active_id().unwrap();
+                    assert_eq!(self.app.tabs[&reopened].path.as_deref(), Some(Path::new("Outside title.md")));
+                    self.first = reopened;
+                    self.phase = 19;
+                }
+                19 if !self.app.tabs[&self.first].loading => {
+                    // Rename it back, so that the session phases find first.md.
+                    let first = self.first;
+                    let tab = self.app.tabs.get_mut(&first).unwrap();
+                    tab.document.select(0, false);
+                    tab.view.top = 0;
+                    self.app.begin_title(first);
+                    assert_eq!(self.app.title_edit.as_ref().unwrap().input.text, "Outside title");
+                    self.app.command(Command::SelectAll);
+                    self.app.title_type("first");
+                    self.app.key(Key::Named(NamedKey::Enter), "enter".into(), None);
+                    self.phase = 20;
+                }
+                20 if self.app.tabs[&self.first].path.as_deref() == Some(Path::new("first.md"))
+                    && !self.app.in_operation(self.first) =>
+                {
+                    assert!(self.outside.path().join("first.md").exists());
                     // Later phases expect the cursor where the earlier phases left it.
                     self.app.tabs.get_mut(&self.first).unwrap().document.select(5, false);
                     self.app.persist_session(false);
@@ -5659,6 +5901,8 @@ mod tests {
             phase: 0,
             first: 0,
             second: 0,
+            fresh: 0,
+            twin: 0,
             sessions_saved: 0,
             wait_for_sessions: 0,
             started: Instant::now(),

@@ -21,6 +21,9 @@ pub struct Tab {
     pub restore_cursor: Option<usize>,
     pub guard_save: bool,
     pub disk_epoch: u64,
+    /// The file name from the note title of an untitled tab. The title and the tab strip
+    /// show it, and Save as suggests it. A file gets it only when the tab is saved.
+    pub suggested_name: Option<String>,
 }
 impl Tab {
     pub fn new(id: u64) -> Self {
@@ -31,6 +34,7 @@ impl Tab {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
+            .or_else(|| self.suggested_name.clone())
             .unwrap_or_else(|| "Untitled.md".into())
     }
 }
