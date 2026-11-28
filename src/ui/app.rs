@@ -80,12 +80,36 @@ pub enum Choose {
     File,
     Save(u64),
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FileOp {
     Create(PathBuf),
     CreateFolder(PathBuf),
     Rename(PathBuf, PathBuf),
     Delete(PathBuf),
+}
+impl FileOp {
+    /// True for the operations that move or remove existing files. While one runs, the
+    /// files that it touches must not be saved or checked.
+    fn changes_existing(&self) -> bool {
+        matches!(self, FileOp::Rename(..) | FileOp::Delete(_))
+    }
+    /// True when `path` is a file or folder that this running operation touches.
+    fn touches(&self, path: &Path) -> bool {
+        match self {
+            FileOp::Rename(old, new) => path.starts_with(old) || path.starts_with(new),
+            FileOp::Delete(target) => path.starts_with(target),
+            FileOp::Create(_) | FileOp::CreateFolder(_) => false,
+        }
+    }
+    /// The path under which the open tabs are after the operation: the new path of a
+    /// renamed file, and the old path when the rename failed or the file was deleted.
+    fn tabs_path(&self, succeeded: bool) -> Option<&Path> {
+        match self {
+            FileOp::Rename(old, new) => Some(if succeeded { new } else { old }),
+            FileOp::Delete(target) => Some(target),
+            FileOp::Create(_) | FileOp::CreateFolder(_) => None,
+        }
+    }
 }
 struct Scan {
     tab: u64,
@@ -243,10 +267,10 @@ pub struct App {
     save_dialog: Option<u64>,
     /// Outside-workspace tabs whose file changed, checked once the events stop.
     tab_changes: Option<TabChanges>,
-    /// Old paths of renames that still run. Saves of the affected tabs wait, because they
-    /// would write the old file again.
-    renaming: Vec<PathBuf>,
-    /// Tabs whose save waits for a running rename.
+    /// Renames and deletes that still run. Saves of the affected tabs wait, because they
+    /// would write the old file again, and the watcher checks skip these files.
+    running: Vec<FileOp>,
+    /// Tabs whose save waits for a running rename or delete.
     waiting_saves: BTreeSet<u64>,
 }
 /// Word around `pos` for double-click selection; scans at most 256 chars each way.
@@ -450,6 +474,32 @@ mod helper_tests {
         }
     }
     #[test]
+    fn running_operations_touch_the_old_and_the_new_path() {
+        let rename = FileOp::Rename("a".into(), "b/c.md".into());
+        assert!(rename.touches(Path::new("a/note.md")));
+        assert!(rename.touches(Path::new("b/c.md")));
+        assert!(!rename.touches(Path::new("b/other.md")));
+        assert!(!rename.touches(Path::new("ab")));
+        let delete = FileOp::Delete("a".into());
+        assert!(delete.touches(Path::new("a")));
+        assert!(delete.touches(Path::new("a/b/c.md")));
+        assert!(!delete.touches(Path::new("b/a")));
+        assert!(!FileOp::Create("a".into()).touches(Path::new("a")));
+        assert!(!FileOp::CreateFolder("a".into()).touches(Path::new("a")));
+    }
+    #[test]
+    fn tabs_move_to_the_new_path_only_after_a_rename_that_worked() {
+        let rename = FileOp::Rename("a".into(), "b".into());
+        assert_eq!(rename.tabs_path(true), Some(Path::new("b")));
+        assert_eq!(rename.tabs_path(false), Some(Path::new("a")));
+        let delete = FileOp::Delete("a".into());
+        assert_eq!(delete.tabs_path(true), Some(Path::new("a")));
+        assert_eq!(delete.tabs_path(false), Some(Path::new("a")));
+        assert_eq!(FileOp::Create("a".into()).tabs_path(true), None);
+        assert!(rename.changes_existing() && delete.changes_existing());
+        assert!(!FileOp::CreateFolder("a".into()).changes_existing());
+    }
+    #[test]
     fn tab_changes_wait_for_quiet_but_not_forever() {
         let start = Instant::now();
         let mut changes = TabChanges::new(start);
@@ -595,7 +645,7 @@ impl App {
             dropped: Vec::new(),
             save_dialog: None,
             tab_changes: None,
-            renaming: Vec::new(),
+            running: Vec::new(),
             waiting_saves: BTreeSet::new(),
         }
     }
@@ -726,8 +776,8 @@ impl App {
         }
     }
     fn set_workspace(&mut self, root: PathBuf) {
-        // The result of a running rename is for the old workspace and is ignored.
-        self.renaming.clear();
+        // The result of a running rename or delete is for the old workspace and is ignored.
+        self.running.clear();
         self.run_waiting_saves();
         // Older sessions can hold the same folder with a \\?\ prefix.
         let plain = platform::plain_path(&root);
@@ -909,6 +959,10 @@ impl App {
         }
     }
     fn check_external(&self, id: u64) {
+        // The old path does not exist while a rename runs. The end of the operation checks again.
+        if self.in_operation(id) {
+            return;
+        }
         let Some(tab) = self.tabs.get(&id).filter(|t| !t.loading && !t.saving) else {
             return;
         };
@@ -1143,31 +1197,39 @@ impl App {
         self.active_pane = pane;
         self.new_tab(pane);
     }
-    /// True when tab `id` shows a file or folder that a running rename moves.
-    fn waits_for_rename(&self, id: u64) -> bool {
+    /// True when tab `id` shows a file or folder that a running rename or delete touches.
+    fn in_operation(&self, id: u64) -> bool {
         let Some(tab) = self.tabs.get(&id).filter(|tab| tab.root == self.root) else {
             return false;
         };
         let Some(path) = &tab.path else {
             return false;
         };
-        self.renaming.iter().any(|old| path.starts_with(old))
+        self.running.iter().any(|operation| operation.touches(path))
     }
-    /// Runs the saves that waited for a rename. A save that still waits for another rename
-    /// goes back to `waiting_saves`.
+    /// True when a tab under `path` has unsaved edits or a running save.
+    fn unsaved_under(&self, path: &Path) -> bool {
+        self.tabs.values().any(|t| {
+            t.root == self.root
+                && t.path.as_ref().is_some_and(|p| p.starts_with(path))
+                && (t.saving || t.document.dirty())
+        })
+    }
+    /// Runs the saves that waited for a rename or delete. A save that still waits for another
+    /// operation goes back to `waiting_saves`.
     fn run_waiting_saves(&mut self) {
         for id in std::mem::take(&mut self.waiting_saves) {
             self.save(id, false);
         }
     }
     fn save(&mut self, id: u64, save_as: bool) {
-        if self.waits_for_rename(id) {
+        if self.in_operation(id) {
             // A save now would write the old file again. The `Operation` event saves the tab.
             self.waiting_saves.insert(id);
             if let Some(tab) = self.tabs.get_mut(&id) {
                 tab.edited = None;
             }
-            self.status = "The file is saved when the rename is done.".into();
+            self.status = "The file is saved when the rename or delete is done.".into();
             return;
         }
         let Some(tab) = self.tabs.get_mut(&id) else {
@@ -1618,9 +1680,9 @@ impl App {
             self.status = "Open a workspace folder first.".into();
             return;
         };
-        if let FileOp::Rename(old, _) = &operation {
-            // Edits made while the rename runs are saved when it is done.
-            self.renaming.push(old.clone());
+        if operation.changes_existing() {
+            // Edits made while the operation runs are saved when it is done.
+            self.running.push(operation.clone());
         }
         let generation = self.generation;
         let proxy = self.proxy.clone();
@@ -2010,11 +2072,7 @@ impl App {
         }
         if let Kind::Rename(old) = &kind {
             // A save that started while the dialog was open would still write to the old path.
-            if self.tabs.values().any(|t| {
-                t.root == self.root
-                    && t.path.as_ref().is_some_and(|p| p.starts_with(old))
-                    && (t.saving || t.document.dirty())
-            }) {
+            if self.unsaved_under(old) {
                 self.note("Save or close your edits before renaming this file or folder.");
                 return;
             }
@@ -2268,8 +2326,14 @@ impl App {
             let query = overlay.query.clone();
             match kind {
                 Kind::Delete(path) => {
-                    self.overlay = None;
-                    self.operation(FileOp::Delete(path));
+                    // An edit or save that started while the dialog was open would write the
+                    // file again.
+                    if self.unsaved_under(&path) {
+                        self.note("Save or close your edits before deleting this file or folder.");
+                    } else {
+                        self.overlay = None;
+                        self.operation(FileOp::Delete(path));
+                    }
                 }
                 Kind::GotoLine => self.goto_line(&query),
                 Kind::Create | Kind::CreateFolder | Kind::Rename(_) => self.submit_name(kind, query),
@@ -4145,10 +4209,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Operation(generation, operation, result)
                 if generation == self.generation =>
             {
-                let renamed = match &operation {
-                    FileOp::Rename(old, _) => Some(old.clone()),
-                    _ => None,
-                };
+                let done = operation.clone();
+                let succeeded = result.is_ok();
                 match result {
                     Ok(()) => {
                         match operation {
@@ -4171,12 +4233,16 @@ impl ApplicationHandler<UserEvent> for App {
                                 self.tree_selected = Some(to);
                             }
                             FileOp::Delete(path) => {
+                                // A tab with edits from while the delete ran stays open. Its
+                                // waiting save writes the file again, like for a file that
+                                // was deleted outside the app, so the edits are kept.
                                 let ids: Vec<_> = self
                                     .tabs
                                     .iter()
                                     .filter(|(_, t)| {
                                         t.root == self.root
                                             && t.path.as_ref().is_some_and(|p| p.starts_with(&path))
+                                            && !t.document.dirty()
                                     })
                                     .map(|(id, _)| *id)
                                     .collect();
@@ -4194,12 +4260,27 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     Err(error) => self.status = error,
                 }
-                if let Some(old) = renamed {
-                    // After the tab paths changed, or after a failed rename with the old paths.
-                    if let Some(index) = self.renaming.iter().position(|path| *path == old) {
-                        self.renaming.remove(index);
+                if done.changes_existing() {
+                    // After the tab paths changed, or after a failed operation with the old paths.
+                    if let Some(index) = self.running.iter().position(|running| *running == done) {
+                        self.running.remove(index);
                     }
                     self.run_waiting_saves();
+                    // Watcher events were skipped while the operation ran: check once now.
+                    if let Some(path) = done.tabs_path(succeeded) {
+                        let ids: Vec<_> = self
+                            .tabs
+                            .iter()
+                            .filter(|(_, t)| {
+                                t.root == self.root
+                                    && t.path.as_ref().is_some_and(|p| p.starts_with(path))
+                            })
+                            .map(|(id, _)| *id)
+                            .collect();
+                        for id in ids {
+                            self.check_external(id);
+                        }
+                    }
                 }
             }
             UserEvent::SessionSaved(closing, result) => match result {
