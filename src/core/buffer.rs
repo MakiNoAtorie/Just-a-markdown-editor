@@ -10,6 +10,10 @@ use std::{
 /// Global because every open document shares the `undo_limit_mb` setting.
 pub static UNDO_LIMIT: AtomicUsize = AtomicUsize::new(50 * 1024 * 1024);
 
+/// Revisions that `mark_saved` can still look up. A save is done within a few edits,
+/// so older entries are dropped to keep the map small.
+const STATE_HISTORY: usize = 4096;
+
 #[derive(Clone, Debug)]
 pub struct Edit {
     pub start: usize,
@@ -100,6 +104,9 @@ impl Document {
         self.replace_rope(range, Rope::from_str(text));
     }
     pub fn replace_rope(&mut self, range: Range<usize>, inserted: Rope) {
+        // A stale or reversed range must not panic: the app aborts on panic and would lose edits.
+        let end = range.end.min(self.text.len_chars());
+        let range = range.start.min(end)..end;
         let changed_line = self.text.char_to_line(range.start);
         let before = (self.cursor, self.anchor);
         let removed = self.text.slice(range.clone()).into();
@@ -129,7 +136,14 @@ impl Document {
         }
         self.revision += 1;
         self.state = self.revision;
+        self.record_state();
+    }
+    /// Remembers which text state the current revision shows, and drops the oldest entries.
+    fn record_state(&mut self) {
         self.states.insert(self.revision, self.state);
+        while self.states.len() > STATE_HISTORY {
+            self.states.pop_first();
+        }
     }
     pub fn insert(&mut self, text: &str) {
         self.replace(self.selection(), text);
@@ -158,7 +172,7 @@ impl Document {
                 edit.before,
             );
             self.state = edit.before_state;
-            self.states.insert(self.revision, self.state);
+            self.record_state();
             self.redo.push(edit);
         }
     }
@@ -171,7 +185,7 @@ impl Document {
                 edit.after,
             );
             self.state = edit.after_state;
-            self.states.insert(self.revision, self.state);
+            self.record_state();
             self.push_undo(edit);
         }
     }
@@ -190,12 +204,17 @@ impl Document {
         if right { pos + chars } else { pos - chars }
     }
     pub fn delete(&mut self, backwards: bool, word: bool) {
-        if self.selection().is_empty() {
+        // A plain caret is restored as a caret by undo, not as a selection of the deleted text.
+        let caret = self.selection().is_empty().then_some((self.cursor, self.anchor));
+        if caret.is_some() {
             self.horizontal(!backwards, true, word);
         }
         let range = self.selection();
         if !range.is_empty() {
             self.replace(range, "");
+            if let (Some(caret), Some(edit)) = (caret, self.undo.back_mut()) {
+                edit.before = caret;
+            }
         }
     }
     pub fn horizontal(&mut self, right: bool, extend: bool, word: bool) {
@@ -206,15 +225,27 @@ impl Document {
             self.cursor
         };
         if range.is_empty() || extend {
+            let from = pos;
             pos = self.grapheme_step(pos, right);
-            if right {
-                if word {
-                    while pos < self.text.len_chars() && !self.text.char(pos).is_whitespace() {
+            // The first char of the step decides: a line break stops a word move at the break.
+            let first = (pos != from).then(|| self.text.char(pos.min(from)));
+            if word && first.is_some_and(|c| !is_line_break(c)) {
+                let blank = |at: usize| {
+                    let c = self.text.char(at);
+                    c.is_whitespace() && !is_line_break(c)
+                };
+                let len = self.text.len_chars();
+                if right {
+                    while pos < len && blank(pos) {
                         pos += 1;
                     }
-                }
-            } else {
-                if word {
+                    while pos < len && !self.text.char(pos).is_whitespace() {
+                        pos += 1;
+                    }
+                } else {
+                    while pos > 0 && blank(pos - 1) {
+                        pos -= 1;
+                    }
                     while pos > 0 && !self.text.char(pos - 1).is_whitespace() {
                         pos -= 1;
                     }
@@ -224,6 +255,11 @@ impl Document {
         self.select(pos, extend);
     }
     pub fn enter(&mut self) {
+        // List context reads the caret only, so a selection is replaced by a plain line break.
+        if !self.selection().is_empty() {
+            self.insert(self.line_ending);
+            return;
+        }
         let start = self.text.line_to_char(self.text.char_to_line(self.cursor));
         let prefix: String = self
             .text
@@ -297,14 +333,17 @@ impl Document {
         }
         if let Some(close) = close {
             // Apostrophes within words are literal, and a backtick after one builds a fence.
+            // A selection is always wrapped, whatever char is next to the caret.
+            let selection = self.selection();
             let before = (self.cursor > 0).then(|| self.text.char(self.cursor - 1));
-            if (text == "'" && before.is_some_and(char::is_alphanumeric))
-                || (text == "`" && before == Some('`'))
+            if selection.is_empty()
+                && ((text == "'" && before.is_some_and(char::is_alphanumeric))
+                    || (text == "`" && before == Some('`')))
             {
                 self.insert(text);
+                self.merge_typing();
                 return;
             }
-            let selection = self.selection();
             if !selection.is_empty() {
                 self.surround(text, close);
             } else {
@@ -348,10 +387,19 @@ impl Document {
     }
     pub fn surround(&mut self, opening: &str, closing: &str) {
         let range = self.selection();
-        let length = range.len();
+        // Inline marks must close before a trailing line break (for example a triple-click
+        // selection), or the closing mark lands on the next line and the mark is void.
+        // A block opening (with a line break) wraps the whole selection.
+        let mut trail = 0;
+        if !opening.contains('\n') && range.len() > 1 && self.text.char(range.end - 1) == '\n' {
+            trail = if range.len() > 2 && self.text.char(range.end - 2) == '\r' { 2 } else { 1 };
+        }
+        let body = range.start..range.end - trail;
+        let length = body.len();
         let mut inserted = Rope::from_str(opening);
-        inserted.append(self.text.slice(range.clone()).into());
+        inserted.append(self.text.slice(body).into());
         inserted.append(Rope::from_str(closing));
+        inserted.append(self.text.slice(range.end - trail..range.end).into());
         self.replace_rope(range.clone(), inserted);
         self.anchor = range.start + opening.chars().count();
         self.cursor = self.anchor + length;
@@ -376,10 +424,22 @@ impl Document {
             } else {
                 remove
             };
-            if !heading && sample.starts_with(marker) {
-                self.replace(start..start + marker.chars().count(), "");
+            // The removed text of a heading is ASCII, so chars and bytes are equal.
+            let (remove, text) = if !heading && sample.starts_with(marker) {
+                (marker.chars().count(), "")
+            } else if heading && sample.get(..remove) == Some(marker) {
+                return; // The line has this heading already.
             } else {
-                self.replace(start..start + remove, marker);
+                (remove, marker)
+            };
+            let caret = self.cursor;
+            self.replace(start..start + remove, text);
+            // Keep the caret in the same place in the text of the line.
+            let added = text.chars().count();
+            let caret = if caret >= start + remove { caret - remove + added } else { start + added };
+            self.select(caret, false);
+            if let Some(edit) = self.undo.back_mut() {
+                edit.after = (self.cursor, self.anchor);
             }
             return;
         }
@@ -403,7 +463,15 @@ impl Document {
                 output.push_str(line);
             }
         }
+        if output == source {
+            return;
+        }
+        // Keep the lines selected, so the same command can be used again to undo the prefix.
         self.replace(start..end, &output);
+        self.anchor = start;
+        if let Some(edit) = self.undo.back_mut() {
+            edit.after = (self.cursor, self.anchor);
+        }
     }
     /// Char range of the whole lines the selection touches. A selection that ends at
     /// the start of a line does not include that line.
@@ -456,7 +524,9 @@ impl Document {
         let output: String = source
             .split_inclusive('\n')
             .map(|line| {
-                if outdent {
+                if !outdent && line.trim().is_empty() {
+                    line.to_owned()
+                } else if outdent {
                     if let Some(rest) = line.strip_prefix('\t') {
                         rest.to_owned()
                     } else {
@@ -471,18 +541,11 @@ impl Document {
         if output == source {
             return;
         }
+        let backwards = self.cursor < self.anchor;
         self.replace(start..end, &output);
-        if range.is_empty() {
-            self.select(
-                (range.start as isize
-                    + if outdent {
-                        output.len() as isize - source.len() as isize
-                    } else {
-                        4
-                    })
-                .max(start as isize) as usize,
-                false,
-            );
+        // Select the changed lines again and keep the direction of the selection.
+        if backwards {
+            (self.cursor, self.anchor) = (start, self.cursor);
         } else {
             self.anchor = start;
         }
@@ -490,6 +553,10 @@ impl Document {
             edit.after = (self.cursor, self.anchor);
         }
     }
+}
+
+fn is_line_break(c: char) -> bool {
+    c == '\n' || c == '\r'
 }
 
 /// Whitespace-separated words that hold a letter or digit, so Markdown marks such as `#` and `|` do not count.
@@ -646,5 +713,190 @@ mod tests {
         doc.select(4, true);
         doc.prefix("## ", true);
         assert_eq!(doc.text.to_string(), "## a\n\n## b");
+    }
+
+    fn doc_at(text: &str, anchor: usize, cursor: usize) -> Document {
+        let mut doc = Document::new(Rope::from_str(text));
+        doc.anchor = anchor;
+        doc.cursor = cursor;
+        doc
+    }
+    #[test]
+    fn replace_clamps_a_stale_range() {
+        let mut doc = Document::new(Rope::from_str("abc"));
+        doc.replace(2..99, "X");
+        assert_eq!(doc.text.to_string(), "abX");
+        doc.replace(50..60, "!");
+        assert_eq!(doc.text.to_string(), "abX!");
+        doc.replace(3..1, "?");
+        assert_eq!(doc.text.to_string(), "a?bX!");
+        doc.undo();
+        doc.undo();
+        doc.undo();
+        assert_eq!(doc.text.to_string(), "abc");
+    }
+    #[test]
+    fn undo_of_backspace_and_delete_restores_a_caret() {
+        let mut doc = Document::new(Rope::from_str("abc"));
+        doc.select(3, false);
+        doc.delete(true, false);
+        doc.undo();
+        assert_eq!(doc.text.to_string(), "abc");
+        assert!(doc.selection().is_empty());
+        assert_eq!(doc.cursor, 3);
+        doc.select(1, false);
+        doc.delete(false, false);
+        doc.undo();
+        assert!(doc.selection().is_empty());
+        assert_eq!(doc.cursor, 1);
+        doc.redo();
+        assert_eq!(doc.text.to_string(), "ac");
+        assert_eq!(doc.cursor, 1);
+    }
+    #[test]
+    fn quotes_and_backticks_wrap_a_selection_of_any_direction() {
+        for (anchor, cursor) in [(0, 3), (3, 0)] {
+            let mut doc = doc_at("foo", anchor, cursor);
+            doc.type_text("'");
+            assert_eq!(doc.text.to_string(), "'foo'");
+        }
+        let mut doc = doc_at("a``", 1, 3);
+        doc.type_text("`");
+        assert_eq!(doc.text.to_string(), "a````");
+        // Without a selection the apostrophe stays literal inside a word.
+        let mut doc = Document::default();
+        doc.type_text("don");
+        doc.type_text("'");
+        assert_eq!(doc.text.to_string(), "don'");
+    }
+    #[test]
+    fn apostrophe_in_a_word_stays_in_one_undo_step() {
+        let mut doc = Document::default();
+        for c in "don't stop".chars() {
+            doc.type_text(&c.to_string());
+        }
+        doc.undo();
+        assert_eq!(doc.text.to_string(), "don't ");
+        doc.undo();
+        assert_eq!(doc.text.to_string(), "");
+    }
+    #[test]
+    fn inline_marks_close_before_the_trailing_line_break() {
+        let mut doc = doc_at("one\ntwo", 0, 4);
+        doc.surround("**", "**");
+        assert_eq!(doc.text.to_string(), "**one**\ntwo");
+        assert_eq!(doc.selection(), 2..5);
+        doc.undo();
+        assert_eq!(doc.text.to_string(), "one\ntwo");
+        let mut doc = doc_at("one\r\ntwo", 0, 5);
+        doc.surround("[", "](https://)");
+        assert_eq!(doc.text.to_string(), "[one](https://)\r\ntwo");
+        // A code block keeps wrapping whole lines.
+        let mut doc = doc_at("one\ntwo", 0, 4);
+        doc.surround("```\n", "\n```");
+        assert_eq!(doc.text.to_string(), "```\none\n\n```two");
+        // A selection of a line break only is wrapped as it is.
+        let mut doc = doc_at("a\nb", 1, 2);
+        doc.surround("*", "*");
+        assert_eq!(doc.text.to_string(), "a*\n*b");
+    }
+    #[test]
+    fn line_prefix_keeps_caret_and_selection() {
+        let mut doc = Document::new(Rope::from_str("hello world"));
+        doc.select(5, false);
+        doc.prefix("## ", true);
+        assert_eq!(doc.text.to_string(), "## hello world");
+        assert_eq!(doc.cursor, 8);
+        doc.undo();
+        assert_eq!(doc.cursor, 5);
+        doc.redo();
+        assert_eq!((doc.cursor, doc.anchor), (8, 8));
+        // A caret inside the removed marker moves to the end of the new marker.
+        let mut doc = doc_at("# a", 1, 1);
+        doc.prefix("## ", true);
+        assert_eq!(doc.text.to_string(), "## a");
+        assert_eq!(doc.cursor, 3);
+        // A selection stays on its lines, so the command toggles them again.
+        let mut doc = doc_at("a\nb\nc\nd", 0, 4);
+        doc.prefix("- ", false);
+        assert_eq!(doc.text.to_string(), "- a\n- b\nc\nd");
+        assert_eq!(doc.selection(), 0..8);
+        doc.prefix("- ", false);
+        assert_eq!(doc.text.to_string(), "a\nb\nc\nd");
+        doc.undo();
+        doc.undo();
+        assert_eq!(doc.text.to_string(), "a\nb\nc\nd");
+    }
+    #[test]
+    fn same_heading_is_not_an_edit() {
+        let mut doc = Document::new(Rope::from_str("# Title"));
+        doc.select(3, false);
+        doc.prefix("# ", true);
+        assert!(!doc.dirty());
+        assert_eq!(doc.revision, 0);
+        assert_eq!(doc.cursor, 3);
+        let mut doc = doc_at("# a\n## b", 0, 8);
+        doc.prefix("# ", true);
+        assert_eq!(doc.text.to_string(), "# a\n# b");
+        doc.prefix("# ", true);
+        assert_eq!(doc.revision, 1);
+    }
+    #[test]
+    fn word_moves_stop_at_line_breaks_and_skip_space_runs() {
+        let mut doc = Document::new(Rope::from_str("foo bar\nbaz"));
+        doc.select(8, false);
+        doc.delete(true, true);
+        assert_eq!(doc.text.to_string(), "foo barbaz");
+        let mut doc = Document::new(Rope::from_str("foo\r\nbar"));
+        doc.select(5, false);
+        doc.delete(true, true);
+        assert_eq!(doc.text.to_string(), "foobar");
+        let mut doc = Document::new(Rope::from_str("foo\nbar"));
+        doc.select(3, false);
+        doc.delete(false, true);
+        assert_eq!(doc.text.to_string(), "foobar");
+        let mut doc = Document::new(Rope::from_str("foo    bar"));
+        doc.select(7, false);
+        doc.delete(true, true);
+        assert_eq!(doc.text.to_string(), "bar");
+        doc.select(0, false);
+        doc.horizontal(true, false, true);
+        assert_eq!(doc.cursor, 3);
+        let mut doc = Document::new(Rope::from_str("a   b"));
+        doc.horizontal(true, false, true);
+        doc.horizontal(true, false, true);
+        assert_eq!(doc.cursor, 5);
+    }
+    #[test]
+    fn indent_skips_blank_lines_and_keeps_direction() {
+        let mut doc = doc_at("a\n\r\nb\n", 6, 0);
+        doc.indent(false);
+        assert_eq!(doc.text.to_string(), "    a\n\r\n    b\n");
+        assert!(doc.cursor < doc.anchor);
+        doc.undo();
+        assert_eq!(doc.text.to_string(), "a\n\r\nb\n");
+        let mut doc = doc_at("    a\n    b", 0, 11);
+        doc.indent(true);
+        assert_eq!(doc.text.to_string(), "a\nb");
+        assert!(doc.cursor > doc.anchor);
+    }
+    #[test]
+    fn enter_over_a_selection_inserts_one_line_break() {
+        let mut doc = doc_at("- one\n- two", 4, 9);
+        doc.enter();
+        assert_eq!(doc.text.to_string(), "- on\nwo");
+        doc.undo();
+        assert_eq!(doc.text.to_string(), "- one\n- two");
+    }
+    #[test]
+    fn state_history_stays_small_and_saves_still_match() {
+        let mut doc = Document::default();
+        for _ in 0..STATE_HISTORY + 100 {
+            doc.insert("x");
+        }
+        assert!(doc.states.len() <= STATE_HISTORY);
+        let revision = doc.revision;
+        doc.mark_saved(revision, doc.text.clone());
+        assert!(!doc.dirty());
     }
 }
