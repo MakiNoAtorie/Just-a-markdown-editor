@@ -15,35 +15,51 @@ pub struct Divider {
     pub down: bool,
 }
 const GAP: u32 = 2;
-fn children(rect: Rect, down: bool, ratio: f32) -> (Rect, Rect) {
+/// Smallest pane size, in pixels, that a split keeps when its parent has room for it.
+#[derive(Clone, Copy, Default)]
+pub struct MinSize {
+    pub width: u32,
+    pub height: u32,
+}
+/// Splits `rect` at `ratio`. The cut moves so that the first part is at least `first_min`
+/// and the second part at least `second_min` long, when `rect` is long enough for both.
+fn children(rect: Rect, down: bool, ratio: f32, first_min: u32, second_min: u32) -> (Rect, Rect) {
     let ratio = ratio.clamp(0.15, 0.85);
+    let total = if down { rect.height } else { rect.width };
+    let mut cut = (total as f32 * ratio) as u32;
+    if total >= first_min + second_min + 2 * GAP {
+        cut = cut.clamp(first_min + GAP, total - second_min - GAP);
+    }
     if down {
-        let height = (rect.height as f32 * ratio) as u32;
         (
             Rect {
-                height: height.saturating_sub(GAP),
+                height: cut.saturating_sub(GAP),
                 ..rect
             },
             Rect {
-                y: rect.y + (height + GAP) as i32,
-                height: rect.height.saturating_sub(height + GAP),
+                y: rect.y + (cut + GAP) as i32,
+                height: rect.height.saturating_sub(cut + GAP),
                 ..rect
             },
         )
     } else {
-        let width = (rect.width as f32 * ratio) as u32;
         (
             Rect {
-                width: width.saturating_sub(GAP),
+                width: cut.saturating_sub(GAP),
                 ..rect
             },
             Rect {
-                x: rect.x + (width + GAP) as i32,
-                width: rect.width.saturating_sub(width + GAP),
+                x: rect.x + (cut + GAP) as i32,
+                width: rect.width.saturating_sub(cut + GAP),
                 ..rect
             },
         )
     }
+}
+/// The parts of a branch in `rect`, with room for the smallest panes of each side when it fits.
+fn branch_parts(rect: Rect, down: bool, ratio: f32, first: &Split, second: &Split, min: MinSize) -> (Rect, Rect) {
+    let (a, b) = (first.min_extent(down, min), second.min_extent(down, min));
+    children(rect, down, ratio, a, b)
 }
 impl Pane {
     pub fn tab(&self) -> Option<u64> {
@@ -126,31 +142,38 @@ impl Split {
             }
         }
     }
-    pub fn leaves(&self, rect: Rect, output: &mut Vec<(u64, Rect)>) {
+    /// Smallest height (`down`) or width that keeps every pane of this split at `min`.
+    fn min_extent(&self, down: bool, min: MinSize) -> u32 {
+        match self {
+            Self::Pane(_) => {
+                if down {
+                    min.height
+                } else {
+                    min.width
+                }
+            }
+            Self::Branch { down: along, first, second, .. } => {
+                let (a, b) = (first.min_extent(down, min), second.min_extent(down, min));
+                if *along == down { a + b + 2 * GAP } else { a.max(b) }
+            }
+        }
+    }
+    /// Pane rectangles in layout order. Each pane is at least `min` large when `rect` has room.
+    pub fn leaves(&self, rect: Rect, min: MinSize, output: &mut Vec<(u64, Rect)>) {
         match self {
             Self::Pane(p) => output.push((p.id, rect)),
-            Self::Branch {
-                down,
-                ratio,
-                first,
-                second,
-            } => {
-                let (a, b) = children(rect, *down, *ratio);
-                first.leaves(a, output);
-                second.leaves(b, output);
+            Self::Branch { down, ratio, first, second } => {
+                let (a, b) = branch_parts(rect, *down, *ratio, first, second, min);
+                first.leaves(a, min, output);
+                second.leaves(b, min, output);
             }
         }
     }
     /// Draggable divider strips, each with the path of child choices that leads to its branch.
-    pub fn dividers(&self, rect: Rect, path: &mut Vec<bool>, out: &mut Vec<Divider>) {
-        if let Self::Branch {
-            down,
-            ratio,
-            first,
-            second,
-        } = self
-        {
-            let (a, b) = children(rect, *down, *ratio);
+    /// Uses the same `min` as `leaves`, so the strips lie between the panes.
+    pub fn dividers(&self, rect: Rect, min: MinSize, path: &mut Vec<bool>, out: &mut Vec<Divider>) {
+        if let Self::Branch { down, ratio, first, second } = self {
+            let (a, b) = branch_parts(rect, *down, *ratio, first, second, min);
             let strip = if *down {
                 Rect {
                     y: a.y + a.height as i32 - 3,
@@ -171,10 +194,10 @@ impl Split {
                 down: *down,
             });
             path.push(false);
-            first.dividers(a, path, out);
+            first.dividers(a, min, path, out);
             path.pop();
             path.push(true);
-            second.dividers(b, path, out);
+            second.dividers(b, min, path, out);
             path.pop();
         }
     }
@@ -239,6 +262,42 @@ mod tests {
         assert_eq!(pane.tab(), Some(12));
     }
     #[test]
+    fn panes_keep_a_minimum_size_when_there_is_room() {
+        let pane = |id| Pane { id, tabs: vec![id], active: 0 };
+        let mut tree = Split::Pane(pane(1));
+        tree.split_at(1, pane(2), true, false);
+        tree.split_at(2, pane(3), true, false);
+        *tree.ratio_mut(&[]).unwrap() = 0.85;
+        let min = MinSize { width: 160, height: 110 };
+        let window = Rect { x: 0, y: 0, width: 800, height: 400 };
+        let mut leaves = Vec::new();
+        tree.leaves(window, min, &mut leaves);
+        assert_eq!(leaves.len(), 3);
+        for (_, rect) in &leaves {
+            assert!(rect.height >= min.height, "{rect:?}");
+        }
+        // The dividers lie in the gaps between the panes.
+        let mut dividers = Vec::new();
+        tree.dividers(window, min, &mut Vec::new(), &mut dividers);
+        for (divider, pair) in dividers.iter().zip(leaves.windows(2)) {
+            let middle = divider.strip.y + divider.strip.height as i32 / 2;
+            assert!(pair[0].1.y + pair[0].1.height as i32 <= middle && middle <= pair[1].1.y);
+        }
+        // Without room for all, the ratio decides and nothing overflows.
+        let small = Rect { height: 200, ..window };
+        let mut leaves = Vec::new();
+        tree.leaves(small, min, &mut leaves);
+        let bottom = leaves.iter().map(|(_, r)| r.y + r.height as i32).max().unwrap();
+        assert!(bottom <= 200);
+        // Side by side, the width counts.
+        let mut wide = Split::Pane(pane(1));
+        wide.split_at(1, pane(2), false, true);
+        *wide.ratio_mut(&[]).unwrap() = 0.15;
+        let mut leaves = Vec::new();
+        wide.leaves(window, min, &mut leaves);
+        assert!(leaves[0].1.width >= min.width);
+    }
+    #[test]
     fn dividers_resize_by_path() {
         let pane = |id| Pane { id, tabs: vec![id], active: 0 };
         let mut tree = Split::Pane(pane(1));
@@ -246,13 +305,13 @@ mod tests {
         tree.split_at(2, pane(3), true, false);
         let window = Rect { x: 0, y: 0, width: 1000, height: 600 };
         let mut dividers = Vec::new();
-        tree.dividers(window, &mut Vec::new(), &mut dividers);
+        tree.dividers(window, MinSize::default(), &mut Vec::new(), &mut dividers);
         assert_eq!(dividers.len(), 2);
         let inner = dividers.iter().find(|d| d.down).unwrap();
         assert_eq!(inner.path, vec![true]);
         *tree.ratio_mut(&inner.path).unwrap() = 0.25;
         let mut leaves = Vec::new();
-        tree.leaves(window, &mut leaves);
+        tree.leaves(window, MinSize::default(), &mut leaves);
         assert!(leaves[1].1.height < leaves[2].1.height);
     }
 }

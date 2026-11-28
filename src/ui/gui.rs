@@ -2,7 +2,7 @@
 //! Everything here only paints and registers hit rectangles; clicks are handled in `app.rs`.
 use super::*;
 use crate::ui::{
-    layout::Divider,
+    layout::{Divider, MinSize},
     menu::{self, EDITOR_MENU, MENUS, Popup, TAB_MENU, TREE_MENU},
 };
 use crate::core::markdown::Format;
@@ -49,13 +49,91 @@ fn hovered(base: u32, p: Palette) -> u32 {
     mix(base, p.text, if p.light { 0.07 } else { 0.09 })
 }
 
-/// First tab shown in a strip that holds `fit` tabs. The active tab sits in the middle, so
+/// First tab shown in a strip that holds `fit` tabs, when `previous` was the first tab shown
+/// before. The strip stays where it is while the active tab is in view, so a click on a tab
+/// does not move the tabs under the pointer. Otherwise the active tab goes to the middle, so
 /// tabs on both sides stay reachable.
-fn first_visible_tab(active: usize, count: usize, fit: usize) -> usize {
+fn first_visible_tab(previous: usize, active: usize, count: usize, fit: usize) -> usize {
     if count <= fit {
         return 0;
     }
+    let previous = previous.min(count - fit);
+    if (previous..previous + fit).contains(&active) {
+        return previous;
+    }
     active.saturating_sub(fit / 2).min(count - fit)
+}
+
+/// Heights of the parts above the text of a pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Chrome {
+    header: u32,
+    toolbar: u32,
+    banner: u32,
+    find: u32,
+}
+impl Chrome {
+    /// Drops parts until `text` pixels stay for the text in a pane `height` high: first the
+    /// toolbar (its commands have shortcuts), then the conflict banner and the tab strip.
+    /// The find bar gets the typed keys, so it stays while it fits in the pane at all.
+    fn fit(mut self, height: u32, text: u32) -> Self {
+        let drops: [fn(&mut Chrome); 3] = [|c| c.toolbar = 0, |c| c.banner = 0, |c| c.header = 0];
+        for drop in drops {
+            if self.header + self.toolbar + self.banner + self.find + text <= height {
+                break;
+            }
+            drop(&mut self);
+        }
+        if self.find > height {
+            self.find = 0;
+        }
+        self
+    }
+}
+
+/// Clips the hit rectangles from index `from` on to `area` and drops the ones outside it,
+/// so that chrome cut off at a pane edge cannot be clicked in the next pane.
+fn clip_hits(hits: &mut Vec<(Rect, Hit)>, from: usize, area: Rect) {
+    let added = hits.split_off(from.min(hits.len()));
+    hits.extend(
+        added
+            .into_iter()
+            .map(|(rect, hit)| (rect.intersect(area), hit))
+            .filter(|(rect, _)| rect.width > 0 && rect.height > 0),
+    );
+}
+
+/// The text a focused input field shows: the text with the IME composition and the caret
+/// mark `│` at the caret. Returns the chars, the index of the first composition char, and
+/// the index just after the caret mark (the part that must stay in view).
+fn compose_field(text: &str, caret: Option<usize>, preedit: &str) -> (Vec<char>, usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let at = caret.unwrap_or(chars.len()).min(chars.len());
+    let mut shown: Vec<char> = chars[..at].to_vec();
+    shown.extend(preedit.chars());
+    shown.push('│');
+    let anchor = shown.len();
+    shown.extend(&chars[at..]);
+    (shown, at, anchor)
+}
+
+/// Box for IME composition text drawn at the editor caret: `width` by `height` at (`x`, `y`),
+/// moved left and up as needed to stay inside `window`.
+fn preedit_box(x: i32, y: i32, width: u32, height: u32, window: Rect) -> Rect {
+    let width = width.min(window.width);
+    let height = height.min(window.height);
+    Rect {
+        x: x.min(window.x + (window.width - width) as i32).max(window.x),
+        y: y.min(window.y + (window.height - height) as i32).max(window.y),
+        width,
+        height,
+    }
+}
+
+/// Where the IME candidate window goes: at the focused field while an overlay takes the
+/// keys, otherwise at the editor caret. None keeps the last position.
+fn ime_target(overlay_focused: bool, field: Option<Rect>, editor: Option<Rect>) -> Option<Rect> {
+    if overlay_focused { field } else { editor }
 }
 
 impl App {
@@ -474,11 +552,13 @@ impl App {
         let count = pane.tabs.len().max(1) as u32;
         let width = (usable / count).clamp(self.su(100.), self.su(190.));
         let fit = (usable / width).max(1) as usize;
-        (first_visible_tab(pane.active, pane.tabs.len(), fit), fit, width)
+        let previous = self.tab_strips.get(&pane.id).copied().unwrap_or(0);
+        (first_visible_tab(previous, pane.active, pane.tabs.len(), fit), fit, width)
     }
     fn paint_tabs(&mut self, pane: &Pane, pane_id: u64, rect: Rect, header: u32, p: Palette) {
         self.renderer.fill(Rect { height: header, ..rect }, p.surface);
         let (first, fit, width) = self.tab_geometry(pane, rect);
+        self.tab_strips.insert(pane_id, first);
         let mut shown = 0;
         for (column, index) in (first..pane.tabs.len()).take(fit).enumerate() {
             shown += 1;
@@ -624,20 +704,52 @@ impl App {
             p,
         );
     }
+    /// Smallest pane that shows the tab strip, the toolbar and a few lines of text.
+    pub(super) fn min_pane(&self) -> MinSize {
+        // At the smallest window, two panes above each other still fit this height.
+        MinSize { width: self.su(160.), height: self.su(116.) }
+    }
+    /// Paints a pane. Nothing is drawn or clickable outside `rect`, also when the pane is too
+    /// small for its chrome.
     pub(super) fn paint_pane(&mut self, pane_id: u64, rect: Rect, focus: bool, p: Palette) {
+        let hits = self.hits.len();
+        self.renderer.set_clip(Some(rect));
+        self.paint_pane_parts(pane_id, rect, focus, p);
+        self.renderer.set_clip(None);
+        clip_hits(&mut self.hits, hits, rect);
+    }
+    fn paint_pane_parts(&mut self, pane_id: u64, rect: Rect, focus: bool, p: Palette) {
         let Some(pane) = self.split.pane(pane_id).cloned() else {
             return;
         };
-        let header = if focus { 0 } else { self.su(36.) };
-        let toolbar = if focus { 0 } else { self.su(38.) };
         let external = pane
             .tab()
             .and_then(|id| self.tabs.get(&id))
             .filter(|t| t.external.is_some())
             .map(|t| t.name());
-        let banner = if focus || external.is_none() { 0 } else { self.su(38.) };
-        if !focus {
+        let find = self
+            .overlay
+            .as_ref()
+            .filter(|o| o.docked() && pane_id == self.active_pane && pane.tab().is_some())
+            .map(|o| o.kind == Kind::Replace);
+        let chrome = Chrome {
+            header: if focus { 0 } else { self.su(36.) },
+            toolbar: if focus { 0 } else { self.su(38.) },
+            banner: if focus || external.is_none() { 0 } else { self.su(38.) },
+            find: match find {
+                Some(true) => self.su(92.),
+                Some(false) => self.su(50.),
+                None => 0,
+            },
+        };
+        let text_room = (self.settings.font_size * self.scale * 1.65).ceil() as u32;
+        let Chrome { header, toolbar, banner, find: find_height } = chrome.fit(rect.height, text_room);
+        // A line under the toolbar when the tab strip or the toolbar shows.
+        let line = u32::from(!focus && header + toolbar > 0);
+        if !focus && header > 0 {
             self.paint_tabs(&pane, pane_id, rect, header, p);
+        }
+        if toolbar > 0 {
             let format = pane
                 .tab()
                 .and_then(|id| self.tabs.get(&id))
@@ -651,37 +763,31 @@ impl App {
                 format,
                 p,
             );
+        }
+        if line > 0 {
             self.renderer.fill(
                 Rect { y: rect.y + (header + toolbar) as i32, height: 1, ..rect },
                 p.border,
             );
-            if let Some(name) = external {
-                self.paint_banner(
-                    Rect { y: rect.y + (header + toolbar) as i32 + 1, height: banner, ..rect },
-                    &name,
-                    p,
-                );
-            }
+        }
+        if let (Some(name), true) = (external, banner > 0) {
+            self.paint_banner(
+                Rect { y: rect.y + (header + toolbar + line) as i32, height: banner, ..rect },
+                &name,
+                p,
+            );
         }
         let Some(id) = pane.tab() else {
             return;
         };
-        let find = self
-            .overlay
-            .as_ref()
-            .filter(|o| o.docked() && pane_id == self.active_pane)
-            .map(|o| o.kind == Kind::Replace);
-        let find_height = match find {
-            Some(true) => self.su(92.),
-            Some(false) => self.su(50.),
-            None => 0,
-        };
-        if find.is_some() {
-            let bar_top = rect.y + (header + toolbar + banner) as i32 + i32::from(!focus);
+        if find_height > 0 {
+            let bar_top = rect.y + (header + toolbar + banner + line) as i32;
             self.paint_findbar(Rect { y: bar_top, height: find_height, ..rect }, p);
         }
         let padding = self.su(27.);
         let top = header + toolbar + banner + find_height;
+        // A short pane keeps less space above and below the text.
+        let padding_y = padding.min(rect.height.saturating_sub(top + text_room) / 2);
         let width = rect
             .width
             .saturating_sub(padding * 2)
@@ -689,9 +795,9 @@ impl App {
             .max(1);
         let editor_rect = Rect {
             x: rect.x + (rect.width.saturating_sub(width) / 2) as i32,
-            y: rect.y + (top + padding) as i32,
+            y: rect.y + (top + padding_y) as i32,
             width,
-            height: rect.height.saturating_sub(top + padding * 2).max(1),
+            height: rect.height.saturating_sub(top + padding_y * 2).max(1),
         };
         let mut settings = self.settings.clone();
         settings.font_size *= self.scale;
@@ -1198,29 +1304,33 @@ impl App {
         self.hits.push((rect, Hit::Do(Act::Block)));
         rect
     }
+    /// A one-line input field. The focused field is the one that gets typed and IME text: it
+    /// shows the IME composition at the caret and tells the IME where its caret is.
     fn field(&mut self, rect: Rect, text: &str, placeholder: &str, caret: Option<usize>, focused: bool, hit: Act, p: Palette) {
         self.renderer.framed(rect, self.su(6.), p.background, if focused { p.accent } else { mix(p.border, p.text, 0.12) });
         let inner = Rect { x: rect.x + self.s(12.), width: rect.width.saturating_sub(self.su(24.)), ..rect };
-        if text.is_empty() && !(focused && caret.is_some()) {
+        let preedit = if focused { self.preedit.clone() } else { String::new() };
+        if focused {
+            // Until the text is measured below, the caret is at the start of the field.
+            self.ime_field = Some(Rect { x: inner.x, width: self.su(2.), ..rect });
+        }
+        if text.is_empty() && preedit.is_empty() && !(focused && caret.is_some()) {
             if focused {
                 self.put("│", inner, 15., p.accent, Face::Normal, Align::Left);
             }
             let hint = Rect { x: inner.x + if focused { self.s(6.) } else { 0 }, ..inner };
             self.put(placeholder, hint, 15., p.muted, Face::Normal, Align::Left);
         } else {
-            let chars: Vec<char> = text.chars().collect();
-            let at = caret.unwrap_or(chars.len()).min(chars.len());
-            let mut shown: String = chars[..at].iter().collect();
-            if focused {
-                shown.push('│');
-            }
-            shown.extend(&chars[at..]);
+            let (shown, composition, anchor) = if focused {
+                compose_field(text, caret, &preedit)
+            } else {
+                (text.chars().collect(), 0, 0)
+            };
             // Cut the text at the front until the caret is inside the field. The text after
             // the caret is clipped by the label.
-            let shown: Vec<char> = shown.chars().collect();
             let anchor = match (caret, focused) {
-                (None, _) => shown.len(),
-                (Some(_), true) => at + 1,
+                (None, false) => shown.len(),
+                (_, true) => anchor,
                 (Some(_), false) => 0,
             };
             let room = inner.width as f32;
@@ -1238,8 +1348,61 @@ impl App {
             }
             let visible: String = shown[low..].iter().collect();
             self.put(&visible, inner, 15., p.text, Face::Normal, Align::Left);
+            if focused {
+                // The composition starts after the visible text before it; underline it.
+                let before: String = shown[low.min(composition)..composition].iter().collect();
+                let x = inner.x + self.measure(&before, size, Face::Normal).round() as i32;
+                if !preedit.is_empty() {
+                    let width = self.measure(&preedit, size, Face::Normal).ceil() as u32;
+                    let y = rect.y + (rect.height as i32 + (size * 1.2) as i32) / 2;
+                    self.renderer.fill(Rect { x, y, width, height: self.su(1.).max(1) }, p.accent);
+                }
+                let line = (size * 1.5).ceil() as u32;
+                let y = rect.y + (rect.height as i32 - line as i32) / 2;
+                self.ime_field = Some(Rect { x, y, width: self.su(2.), height: line });
+            }
         }
         self.hits.push((rect, Hit::Do(hit)));
+    }
+    /// Paints the IME composition at the editor caret, on its own background so that it does
+    /// not mix with the text below. A focused overlay field paints its own composition.
+    pub(super) fn paint_preedit(&mut self, window: Rect, p: Palette) {
+        if self.preedit.is_empty() || self.overlay.as_ref().is_some_and(|o| o.focused) {
+            return;
+        }
+        let Some(caret) = self.editor_caret() else {
+            return;
+        };
+        let preedit = self.preedit.clone();
+        let size = self.settings.font_size * self.scale;
+        let pad = self.su(4.);
+        let width = self.measure(&preedit, size, Face::Normal).ceil() as u32 + pad * 2;
+        let area = preedit_box(caret.x - pad as i32, caret.y, width, caret.height, window);
+        self.renderer.fill_round(area, self.su(3.), p.raised);
+        let underline = Rect {
+            x: area.x + pad as i32,
+            y: area.y + area.height as i32 - self.s(3.),
+            width: area.width.saturating_sub(pad * 2),
+            height: self.su(1.).max(1),
+        };
+        self.renderer.fill(underline, p.accent);
+        let text = Rect { x: area.x + pad as i32, width: area.width.saturating_sub(pad), ..area };
+        self.label_face(&preedit, text, size, p.text, Face::Normal, Wrap::None);
+    }
+    /// The caret of the active editor in window pixels, one line high.
+    fn editor_caret(&self) -> Option<Rect> {
+        let tab = self.tabs.get(&self.active_id()?)?;
+        let (x, y) = tab.view.caret(tab.document.cursor)?;
+        let rect = tab.view.rect?;
+        let height = (self.settings.font_size * self.scale * 1.65).ceil() as u32;
+        Some(Rect { x: rect.x + x as i32, y: rect.y + y as i32, width: self.su(2.).max(1), height })
+    }
+    /// Where the IME candidate window should go this frame. Uses the field caret that the
+    /// painted field stored, and clears it for the next frame.
+    pub(super) fn ime_area(&mut self) -> Option<Rect> {
+        let field = self.ime_field.take();
+        let overlay_focused = self.overlay.as_ref().is_some_and(|o| o.focused);
+        ime_target(overlay_focused, field, self.editor_caret())
     }
     pub(super) fn paint_overlay(&mut self, window: Rect, top: i32, p: Palette) {
         let Some(overlay) = &self.overlay else {
@@ -1755,8 +1918,11 @@ Type a different folder path to move it as well.", base(old)),
     pub(super) fn dividers_for(&mut self, center: Rect) {
         self.dividers.clear();
         let mut found: Vec<Divider> = Vec::new();
-        self.split.dividers(center, &mut Vec::new(), &mut found);
+        self.split.dividers(center, self.min_pane(), &mut Vec::new(), &mut found);
         self.dividers = found;
+        // Forget the tab strips of closed panes.
+        let split = &self.split;
+        self.tab_strips.retain(|pane, _| split.pane(*pane).is_some());
     }
 }
 
@@ -1771,26 +1937,101 @@ fn face_attrs(font: &str, tint: u32, face: Face) -> Attrs<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::first_visible_tab;
+    use super::*;
 
     #[test]
     fn all_tabs_fit() {
-        assert_eq!(first_visible_tab(3, 4, 5), 0);
-        assert_eq!(first_visible_tab(0, 5, 5), 0);
+        assert_eq!(first_visible_tab(2, 3, 4, 5), 0);
+        assert_eq!(first_visible_tab(0, 0, 5, 5), 0);
     }
 
     #[test]
     fn active_tab_is_in_view_with_tabs_on_both_sides() {
-        // 10 tabs, 5 fit: tabs 5..10 show for active 7, so tabs 8 and 9 stay reachable.
-        assert_eq!(first_visible_tab(7, 10, 5), 5);
+        // 10 tabs, 5 fit: an active tab out of view goes to the middle, so tabs 8 and 9 stay reachable.
+        assert_eq!(first_visible_tab(0, 7, 10, 5), 5);
         for count in 1..20 {
             for fit in 1..=count {
-                for active in 0..count {
-                    let first = first_visible_tab(active, count, fit);
-                    assert!(first <= active && active < first + fit);
-                    assert!(first + fit <= count);
+                for previous in 0..count {
+                    for active in 0..count {
+                        let first = first_visible_tab(previous, active, count, fit);
+                        assert!(first <= active && active < first + fit);
+                        assert!(first + fit <= count);
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn clicking_a_visible_tab_does_not_move_the_strip() {
+        // Tabs 3..8 show; clicking tab 4 or tab 7 keeps them where they are.
+        assert_eq!(first_visible_tab(3, 4, 10, 5), 3);
+        assert_eq!(first_visible_tab(3, 7, 10, 5), 3);
+        // Closing tabs at the end pulls the strip back so that it stays full.
+        assert_eq!(first_visible_tab(5, 6, 8, 5), 3);
+        // Ctrl+Tab past the right edge scrolls.
+        assert_eq!(first_visible_tab(3, 8, 10, 5), 5);
+    }
+
+    #[test]
+    fn short_panes_drop_chrome_toolbar_first_and_keep_the_find_bar() {
+        let all = Chrome { header: 36, toolbar: 38, banner: 38, find: 50 };
+        assert_eq!(all.fit(400, 30), all);
+        assert_eq!(all.fit(170, 30), Chrome { toolbar: 0, ..all });
+        assert_eq!(all.fit(120, 30), Chrome { toolbar: 0, banner: 0, ..all });
+        assert_eq!(all.fit(70, 30), Chrome { header: 0, toolbar: 0, banner: 0, find: 50 });
+        assert_eq!(all.fit(40, 30), Chrome { header: 0, toolbar: 0, banner: 0, find: 0 });
+        let plain = Chrome { header: 36, toolbar: 38, banner: 0, find: 0 };
+        assert_eq!(plain.fit(104, 30), plain);
+        assert_eq!(plain.fit(103, 30), Chrome { toolbar: 0, ..plain });
+    }
+
+    #[test]
+    fn hits_outside_a_pane_are_clipped_or_dropped() {
+        let pane = Rect { x: 0, y: 0, width: 100, height: 50 };
+        let before = (Rect { x: 0, y: 200, width: 10, height: 10 }, Hit::Do(Act::Block));
+        let mut hits = vec![before.clone()];
+        hits.push((Rect { x: 10, y: 40, width: 20, height: 30 }, Hit::Command(Command::Bold)));
+        hits.push((Rect { x: 10, y: 60, width: 20, height: 30 }, Hit::Command(Command::Italic)));
+        clip_hits(&mut hits, 1, pane);
+        assert_eq!(hits.len(), 2);
+        // Hits from before the pane are not changed.
+        assert_eq!(hits[0].0.y, 200);
+        assert!(matches!(hits[1].1, Hit::Command(Command::Bold)));
+        assert_eq!((hits[1].0.y, hits[1].0.height), (40, 10));
+    }
+
+    #[test]
+    fn ime_composition_sits_at_the_field_caret() {
+        let (shown, start, anchor) = compose_field("abcd", Some(2), "日本");
+        assert_eq!(shown.iter().collect::<String>(), "ab日本│cd");
+        assert_eq!((start, anchor), (2, 5));
+        let (shown, start, anchor) = compose_field("ab", None, "");
+        assert_eq!(shown.iter().collect::<String>(), "ab│");
+        assert_eq!((start, anchor), (2, 3));
+        // A stale caret past the end is clamped.
+        let (_, start, _) = compose_field("ab", Some(9), "x");
+        assert_eq!(start, 2);
+    }
+
+    #[test]
+    fn ime_window_follows_the_focused_input() {
+        let field = Some(Rect { x: 1, y: 2, width: 2, height: 20 });
+        let editor = Some(Rect { x: 50, y: 60, width: 2, height: 26 });
+        assert_eq!(ime_target(true, field, editor).map(|r| r.x), Some(1));
+        assert_eq!(ime_target(false, field, editor).map(|r| r.x), Some(50));
+        // A dialog without a field keeps the IME where it was, not at the hidden editor caret.
+        assert!(ime_target(true, None, editor).is_none());
+    }
+
+    #[test]
+    fn preedit_box_stays_in_the_window() {
+        let window = Rect { x: 0, y: 0, width: 300, height: 200 };
+        let inside = preedit_box(10, 20, 100, 30, window);
+        assert_eq!((inside.x, inside.y), (10, 20));
+        let right = preedit_box(250, 190, 100, 30, window);
+        assert_eq!((right.x, right.y, right.width), (200, 170, 100));
+        let huge = preedit_box(-5, 10, 900, 30, window);
+        assert_eq!((huge.x, huge.width), (0, 300));
     }
 }

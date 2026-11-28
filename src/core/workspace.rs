@@ -59,10 +59,12 @@ pub fn fuzzy(query: &str, candidate: &str) -> Option<i32> {
     }
     Some(score - candidate.len().min(100) as i32 / 8)
 }
-/// Folders that `index` does not enter.
+/// Folders that `index` does not enter: hidden folders such as `.git`, build output, and
+/// Windows system folders that exist when a drive root or a user folder is the workspace.
 fn skipped_folder(name: &OsStr) -> bool {
     let name = name.to_string_lossy();
-    name.starts_with('.') || ["node_modules", "target"].contains(&name.as_ref())
+    name.starts_with(['.', '$'])
+        || ["node_modules", "target", "AppData", "System Volume Information"].contains(&name.as_ref())
 }
 /// Whether a change at `path` can add or remove files in the result of `index`.
 /// Changes inside skipped folders, such as `.git`, cannot.
@@ -83,28 +85,84 @@ pub fn may_change_index(path: &Path) -> bool {
     // The last name can be a file or a folder. With a skipped name, only a Markdown file is indexed.
     !skipped_folder(last) || markdown_file(path)
 }
-pub fn index(storage: &super::storage::LocalStorage) -> Vec<std::path::PathBuf> {
+/// Limits for `index`, so that a large folder (a drive root, a user folder or a network
+/// share) cannot keep the index busy.
+pub struct IndexLimits {
+    /// Most Markdown files in the result.
+    pub files: usize,
+    /// Most folder entries (files and folders of any type) that are read.
+    pub entries: usize,
+    /// Longest time for one walk.
+    pub time: Duration,
+}
+impl Default for IndexLimits {
+    fn default() -> Self {
+        Self {
+            files: 20_000,
+            entries: 200_000,
+            time: Duration::from_secs(10),
+        }
+    }
+}
+/// The Markdown files of a workspace, sorted.
+pub struct Index {
+    pub files: Vec<PathBuf>,
+    /// False when a limit stopped the walk, so some files can be missing.
+    pub complete: bool,
+}
+impl Index {
+    /// A status bar note for an incomplete index, or None.
+    pub fn note(&self) -> Option<String> {
+        (!self.complete).then(|| {
+            format!(
+                "This folder is very large: only {} Markdown files are indexed for quick open and folder search.",
+                self.files.len()
+            )
+        })
+    }
+}
+/// The Markdown files of the workspace, within the default limits.
+pub fn index(storage: &super::storage::LocalStorage) -> Vec<PathBuf> {
+    index_within(storage, &IndexLimits::default()).files
+}
+/// Walks the workspace breadth-first, so that files near the root are kept when a limit stops
+/// the walk. Skipped folders, hidden or system folders and folder links are not entered.
+pub fn index_within(storage: &super::storage::LocalStorage, limits: &IndexLimits) -> Index {
+    let started = Instant::now();
     let mut files = Vec::new();
-    let mut pending = vec![std::path::PathBuf::from(".")];
-    while let Some(folder) = pending.pop() {
-        if let Ok(entries) = storage.list(&folder) {
-            for entry in entries {
+    let mut read = 0;
+    let mut complete = true;
+    let mut pending = std::collections::VecDeque::from([PathBuf::from(".")]);
+    'walk: while let Some(folder) = pending.pop_front() {
+        if started.elapsed() > limits.time {
+            complete = false;
+            break;
+        }
+        let Ok(entries) = storage.list(&folder) else {
+            continue;
+        };
+        for entry in entries {
+            read += 1;
+            let note = !entry.directory && markdown_file(&entry.path);
+            if read > limits.entries || (note && files.len() >= limits.files) {
+                complete = false;
+                break 'walk;
+            }
+            if entry.directory {
                 // Folder links can point back up the tree and loop forever.
-                if entry.directory && entry.link {
-                    continue;
+                let skipped = entry.link
+                    || entry.hidden
+                    || skipped_folder(entry.path.file_name().unwrap_or_default());
+                if !skipped {
+                    pending.push_back(entry.path);
                 }
-                if entry.directory {
-                    if !skipped_folder(entry.path.file_name().unwrap_or_default()) {
-                        pending.push(entry.path);
-                    }
-                } else if markdown_file(&entry.path) {
-                    files.push(entry.path);
-                }
+            } else if note {
+                files.push(entry.path);
             }
         }
     }
     files.sort();
-    files
+    Index { files, complete }
 }
 /// Watcher events collected so that a burst of changes causes one refresh.
 pub struct ChangeBatch {
@@ -368,6 +426,38 @@ mod tests {
         batch.add(PathBuf::new(), later);
         assert!(batch.rescan());
         assert_eq!(batch.paths.len(), 3);
+    }
+    #[test]
+    fn index_stops_at_its_limits_and_keeps_files_near_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("deep").join("deeper")).unwrap();
+        for name in ["a.md", "b.md", "deep/c.md", "deep/deeper/d.md"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        for skipped in [".git", "$Recycle.Bin", "AppData", "node_modules"] {
+            std::fs::create_dir(root.join(skipped)).unwrap();
+            std::fs::write(root.join(skipped).join("hidden.md"), "x").unwrap();
+        }
+        let storage = super::super::storage::LocalStorage::new(root.to_path_buf());
+        let all = index_within(&storage, &IndexLimits::default());
+        assert!(all.complete && all.note().is_none());
+        assert_eq!(all.files.len(), 4);
+        let limits = IndexLimits { files: 2, ..IndexLimits::default() };
+        let some = index_within(&storage, &limits);
+        assert!(!some.complete);
+        assert_eq!(some.files, vec![PathBuf::from("a.md"), PathBuf::from("b.md")]);
+        assert!(some.note().unwrap().contains("only 2 Markdown files"));
+        // Exactly at the file limit is still complete.
+        let exact = index_within(&storage, &IndexLimits { files: 4, ..IndexLimits::default() });
+        assert!(exact.complete);
+        let few = index_within(&storage, &IndexLimits { entries: 3, ..IndexLimits::default() });
+        assert!(!few.complete);
+        // With no time, the walk stops before the first folder (unless the clock did not move).
+        let none = index_within(&storage, &IndexLimits { time: Duration::ZERO, ..IndexLimits::default() });
+        assert!(none.files.is_empty() || none.complete);
+        assert!(!may_change_index(Path::new("$Recycle.Bin/x.md")));
+        assert!(!may_change_index(Path::new("AppData/Local/cache.dat")));
     }
     #[test]
     fn index_skips_folder_links() {
