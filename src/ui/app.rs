@@ -777,9 +777,12 @@ impl App {
         tab.failed = false;
         let cursor = tab.document.cursor;
         let old = std::mem::replace(&mut tab.document, crate::core::buffer::Document::new(text));
+        // `top` is a char index: keep the view on the same line and column of the new text.
+        let lines = 0..tab.document.text.len_lines();
+        tab.view.follow_edit(&old.text, &tab.document.text, lines);
         std::thread::spawn(move || drop(old));
         tab.document.select(cursor, false);
-        tab.view.clear_cache();
+        tab.view.reset();
         self.scan(id, true);
     }
     /// Opens a workspace file in a tab, or shows its tab when it is already open.
@@ -2095,10 +2098,18 @@ impl App {
             Command::Undo | Command::Redo => {
                 if let Some(id) = editable {
                     if let Some(tab) = self.tabs.get_mut(&id) {
+                        let before = tab.document.text.clone();
+                        let revision = tab.document.revision;
                         if command == Command::Undo {
                             tab.document.undo();
                         } else {
                             tab.document.redo();
+                        }
+                        // `top` is a char index, so a change above it (for example the undo
+                        // of a Replace All) would start the view in the middle of a line.
+                        if tab.document.revision != revision {
+                            let changed = tab.document.changed.clone();
+                            tab.view.follow_edit(&before, &tab.document.text, changed);
                         }
                     }
                     self.edited(id);
@@ -2539,15 +2550,18 @@ impl App {
                 tab.view.ensure_cursor();
             }
             Key::Named(NamedKey::PageUp | NamedKey::PageDown) => {
-                tab.view.scroll(
-                    &tab.document,
-                    if matches!(key, Key::Named(NamedKey::PageDown)) {
-                        18
-                    } else {
-                        -18
-                    },
+                let down = matches!(key, Key::Named(NamedKey::PageDown));
+                let mut settings = self.settings.clone();
+                settings.font_size *= self.scale;
+                tab.view.page(
+                    &mut tab.document,
+                    &tab.blocks,
+                    &settings,
+                    &mut self.fonts,
+                    down,
+                    shift,
                 );
-                tab.document.select(tab.view.top, shift);
+                tab.view.ensure_cursor();
             }
             Key::Named(NamedKey::Backspace) if !tab.loading => {
                 tab.document.delete(true, primary);

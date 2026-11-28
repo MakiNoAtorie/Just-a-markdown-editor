@@ -1,6 +1,10 @@
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ropey::Rope;
-use std::ops::Range;
+use std::{
+    borrow::Cow,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Style {
@@ -53,18 +57,43 @@ impl Presentation {
     }
 }
 
+/// An open code fence: its marker, the marker length and the container that holds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fence {
+    marker: char,
+    length: usize,
+    /// Content column of the list item that holds an indented fence; 0 for other fences.
+    indent: usize,
+    /// Count of `>` quote markers before the fence.
+    quotes: usize,
+}
+/// The block state between two lines: the open code fence, and the list item that an indented
+/// line can still belong to, as its quote depth and content column.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Context {
+    fence: Option<Fence>,
+    item: Option<(usize, usize)>,
+}
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BlockLine {
-    pub before: Option<(char, usize)>,
-    pub after: Option<(char, usize)>,
+    /// The code fence this line is inside. A closing fence line is inside its fence.
+    pub fence: Option<Fence>,
+    /// The state before and after this line.
+    pub before: Context,
+    pub after: Context,
     pub heading: Option<(u8, String)>,
     prefix: String,
 }
+/// Gives each change of a BlockIndex a number that no other index state has.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Default)]
 pub struct BlockIndex {
     pub lines: im::Vector<BlockLine>,
     pub headings: im::OrdMap<usize, (u8, String)>,
     pub levels: [im::OrdMap<usize, String>; 6],
+    /// Changes with every update, so a cache can see an index that arrives for a text
+    /// revision that the cache already saw.
+    generation: u64,
 }
 impl BlockIndex {
     /// Only prefixes affect fence state. A 10 MiB physical line is never flattened.
@@ -72,6 +101,7 @@ impl BlockIndex {
         self.update_range(rope, from_line..from_line + 1);
     }
     pub fn update_range(&mut self, rope: &Rope, dirty: Range<usize>) {
+        self.generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         let count = rope.len_lines();
         let initial = self.lines.is_empty();
         let from = dirty.start.min(count.saturating_sub(1));
@@ -116,9 +146,9 @@ impl BlockIndex {
             }
         }
         let mut state = if from == 0 {
-            None
+            Context::default()
         } else {
-            self.lines.get(from - 1).and_then(|l| l.after)
+            self.lines.get(from - 1).map_or_else(Context::default, |l| l.after)
         };
         for line in from..count {
             let prefix: String = rope.line(line).chars().take(512).collect();
@@ -127,10 +157,11 @@ impl BlockIndex {
             let trimmed = body.trim_start_matches(' ');
             let indentation = body.len() - trimmed.len();
             let before = state;
-            state = fence_after(state, body);
+            let fence;
+            (fence, state) = scan_line(state, body);
             let level = trimmed.chars().take_while(|c| *c == '#').count();
             // With 4 or more spaces of indentation, a "#" line is indented code.
-            let heading = if before.is_none()
+            let heading = if fence.is_none()
                 && indentation <= 3
                 && (1..=6).contains(&level)
                 && trimmed.as_bytes().get(level) == Some(&b' ')
@@ -148,6 +179,7 @@ impl BlockIndex {
                 None
             };
             let entry = BlockLine {
+                fence,
                 before,
                 after: state,
                 heading,
@@ -169,7 +201,15 @@ impl BlockIndex {
         }
     }
     pub fn in_code(&self, line: usize) -> bool {
-        self.lines.get(line).is_some_and(|l| l.before.is_some())
+        self.lines.get(line).is_some_and(|l| l.fence.is_some())
+    }
+    /// True when `line` is code or opens a code fence, so all of its text is drawn as code.
+    pub fn code_style(&self, line: usize) -> bool {
+        self.lines.get(line).is_some_and(|l| l.fence.is_some() || l.after.fence.is_some())
+    }
+    /// A number that changes whenever the index changes.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -185,25 +225,99 @@ fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
     // The marker is ASCII, so its length in bytes is the same as in characters.
     (length >= 3).then(|| (marker, length, &trimmed[length..]))
 }
-/// The fence that is open after `line`, given the fence that is open before it.
-/// A fence line always changes the state; other lines keep it.
-fn fence_after(open: Option<(char, usize)>, line: &str) -> Option<(char, usize)> {
-    match (open, fence_marker(line)) {
+/// The marker and length of a fence that `line` opens.
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    match fence_marker(line) {
         // The info string of a backtick fence can't hold a backtick: "```x```" is inline code.
-        (None, Some((marker, length, info))) if marker == '~' || !info.contains('`') => {
-            Some((marker, length))
-        }
-        // A closing fence uses the same marker, is at least as long, and has no info string.
-        (Some((open, size)), Some((marker, length, rest)))
-            if marker == open && length >= size && rest.trim().is_empty() =>
-        {
-            None
-        }
-        _ => open,
+        Some((marker, length, info)) if marker == '~' || !info.contains('`') => Some((marker, length)),
+        _ => None,
     }
 }
+/// The text after `count` quote markers (`>`, each with up to 3 spaces before it and an
+/// optional space after it), or None when the line has fewer markers.
+fn strip_quotes(line: &str, count: usize) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..count {
+        let trimmed = rest.trim_start_matches(' ');
+        if rest.len() - trimmed.len() > 3 {
+            return None;
+        }
+        let after = trimmed.strip_prefix('>')?;
+        rest = after.strip_prefix(' ').unwrap_or(after);
+    }
+    Some(rest)
+}
+/// The quote depth of a line and the text after its quote markers.
+fn quote_depth(line: &str) -> (usize, &str) {
+    let mut depth = 0;
+    let mut rest = line;
+    while let Some(next) = strip_quotes(rest, 1) {
+        depth += 1;
+        rest = next;
+    }
+    (depth, rest)
+}
+/// Leading spaces of `text`.
+fn spaces(text: &str) -> usize {
+    text.len() - text.trim_start_matches(' ').len()
+}
+/// The list item that the line after `rest` can belong to. `rest` is a line without its
+/// `depth` quote markers. A line that is not blank, not a list item and not indented to the
+/// content of the item ends the item. A lazy continuation line ends it too. This keeps the
+/// rule simple: an indented fence after such a line stays indented code.
+fn next_item(item: Option<(usize, usize)>, depth: usize, rest: &str) -> Option<(usize, usize)> {
+    if rest.trim().is_empty() {
+        return item;
+    }
+    let indent = spaces(rest);
+    let body = &rest[indent..];
+    if let Some(length) = list_marker(body) {
+        let gap = body[length..].bytes().take_while(|b| *b == b' ').count();
+        // CommonMark: 5 or more spaces after the marker start indented code, at one space.
+        let gap = if (1..=4).contains(&gap) { gap } else { 1 };
+        return Some((depth, indent + length + gap));
+    }
+    item.filter(|&(quotes, column)| quotes == depth && indent >= column)
+}
+/// Scans one line (with its line break, without a byte order mark) after the state `context`.
+/// Returns the fence that the line is inside, and the state after the line.
+///
+/// A fence can be in a quote ("> ```") or in a list item, indented to the item content
+/// ("- step" then "    ```"). Its content ends at its closing fence or at the end of its
+/// container: a line with fewer quote markers, or a line indented less than the item content.
+fn scan_line(context: Context, line: &str) -> (Option<Fence>, Context) {
+    if let Some(fence) = context.fence {
+        let rest = strip_quotes(line, fence.quotes)
+            .filter(|rest| rest.trim().is_empty() || spaces(rest) >= fence.indent);
+        if let Some(rest) = rest {
+            let rest = if rest.trim().is_empty() { rest } else { &rest[fence.indent..] };
+            // A closing fence uses the same marker, is at least as long, and has no info string.
+            let closed = fence_marker(rest).is_some_and(|(marker, length, after)| {
+                marker == fence.marker && length >= fence.length && after.trim().is_empty()
+            });
+            let open = (!closed).then_some(fence);
+            return (Some(fence), Context { fence: open, ..context });
+        }
+        // The container ended, and the code block with it. The line is scanned as new.
+    }
+    let (depth, rest) = quote_depth(line);
+    let indent = spaces(rest);
+    let opened = match fence_open(rest) {
+        Some((marker, length)) => Some(Fence { marker, length, indent: 0, quotes: depth }),
+        // An indented fence counts only in a list item, indented to the item content.
+        None => context
+            .item
+            .filter(|&(quotes, column)| quotes == depth && (column..=column + 3).contains(&indent))
+            .and_then(|(_, column)| {
+                let (marker, length) = fence_open(&rest[column..])?;
+                Some(Fence { marker, length, indent: column, quotes: depth })
+            }),
+    };
+    let item = if opened.is_some() { context.item } else { next_item(context.item, depth, rest) };
+    (None, Context { fence: opened, item })
+}
 /// A fence that no line can close, used when the open fence is not known.
-const UNKNOWN_FENCE: (char, usize) = ('`', usize::MAX);
+const UNKNOWN_FENCE: Fence = Fence { marker: '`', length: usize::MAX, indent: 0, quotes: 0 };
 
 /// The length in bytes of a list marker ("-", "*", "+", "1.", "1)") at the start of `text`.
 /// The marker must be followed by a space, a tab or the end of the line.
@@ -217,11 +331,22 @@ fn list_marker(text: &str) -> Option<usize> {
     matches!(text.as_bytes().get(length), None | Some(b' ' | b'\t' | b'\r' | b'\n')).then_some(length)
 }
 
+/// Where a chunk of source starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Start {
+    /// At the start of a line, with the state before it (`BlockLine::before`).
+    Line(Context),
+    /// In the middle of a line: a later chunk of a long line. The first line of such a chunk
+    /// is inline text, so a "#", "- " or "> " at its start is not a block marker.
+    /// `code` is true when the line is code; then the whole chunk is code.
+    Inside { code: bool },
+}
+
 /// Parse a bounded viewport chunk. Raw source remains on the cursor's physical line.
 ///
 /// `initial_code` tells that a code fence is open before the chunk, but not which one. The
 /// first line then closes the block if it is a bare fence line. Use `present_in` when the
-/// open fence is known.
+/// state before the chunk is known.
 pub fn present(
     source: &str,
     start: usize,
@@ -229,38 +354,49 @@ pub fn present(
     show_markers: bool,
     initial_code: bool,
 ) -> Presentation {
-    let open = initial_code.then(|| {
+    let fence = initial_code.then(|| {
         let first = source.split_inclusive('\n').next().unwrap_or("");
         let first = first.strip_prefix('\u{FEFF}').unwrap_or(first);
         match fence_marker(first) {
-            Some((marker, length, rest)) if rest.trim().is_empty() => (marker, length),
+            Some((marker, length, rest)) if rest.trim().is_empty() => {
+                Fence { marker, length, indent: 0, quotes: 0 }
+            }
             _ => UNKNOWN_FENCE,
         }
     });
-    present_with(source, start, cursor_line, show_markers, open, false)
+    let context = Context { fence, item: None };
+    present_with(source, start, cursor_line, show_markers, context, false, false)
 }
-/// Like `present`, but with the fence that is open before the chunk (`BlockLine::before`).
-/// When `initial_code` is true and `open_fence` is `None`, the code block stays open to the
-/// end of the chunk; this is the case for a later chunk of a long fence line.
+/// Like `present`, but the chunk starts as `from` tells.
 pub fn present_in(
     source: &str,
     start: usize,
     cursor_line: Option<usize>,
     show_markers: bool,
-    initial_code: bool,
-    open_fence: Option<(char, usize)>,
+    from: Start,
 ) -> Presentation {
-    let open = initial_code.then(|| open_fence.unwrap_or(UNKNOWN_FENCE));
-    present_with(source, start, cursor_line, show_markers, open, false)
+    let (context, inside) = match from {
+        Start::Line(context) => (context, false),
+        Start::Inside { code } => {
+            let fence = code.then_some(UNKNOWN_FENCE);
+            (Context { fence, item: None }, true)
+        }
+    };
+    present_with(source, start, cursor_line, show_markers, context, inside, false)
 }
-/// `open_fence` is the code fence open before the chunk. A `table_cell` has no code fences, and
-/// its `|` characters are text; other lines that contain `|` stay monospace source.
+/// Text put before a chunk that starts inside a line, so the parser sees inline text only.
+/// The space lets emphasis open at the first character of the chunk.
+const INLINE_PREFIX: &str = "a ";
+/// `context` is the state before the chunk, and `inside` tells that the first line of the chunk
+/// starts in the middle of a source line. A `table_cell` has no code fences, and its `|`
+/// characters are text; other lines that contain `|` stay monospace source.
 fn present_with(
     source: &str,
     start: usize,
     cursor_line: Option<usize>,
     show_markers: bool,
-    open_fence: Option<(char, usize)>,
+    context: Context,
+    inside: bool,
     table_cell: bool,
 ) -> Presentation {
     let mut output = Presentation {
@@ -269,18 +405,22 @@ fn present_with(
         ..Default::default()
     };
     let mut char_offset = start;
-    let mut open = open_fence;
+    let mut context = context;
     for (line_i, line) in source.split_inclusive('\n').enumerate() {
+        // The first line of a chunk inside a line has no line start, so no block markers.
+        let inline = inside && line_i == 0;
         // A byte order mark stays in the file but is parsed and drawn as absent.
-        let bom = if line.starts_with('\u{FEFF}') { 3 } else { 0 };
+        let bom = if !inline && line.starts_with('\u{FEFF}') { 3 } else { 0 };
         let trimmed = line[bom..].trim_start();
-        let before = open;
-        if !table_cell {
-            open = fence_after(open, &line[bom..]);
-        }
-        // Only an opening or closing fence changes the state.
-        let fence = open != before;
-        let is_code = before.is_some() || fence;
+        let (fence, after) = if table_cell || inline {
+            (context.fence, context)
+        } else {
+            scan_line(context, &line[bom..])
+        };
+        context = after;
+        // Only an opening or closing fence line changes the fence.
+        let fence_line = fence != after.fence;
+        let is_code = fence.is_some() || after.fence.is_some();
         let raw = show_markers || cursor_line == Some(line_i);
         let mut styles = vec![
             Style {
@@ -289,17 +429,26 @@ fn present_with(
             };
             line.len()
         ];
-        let mut keep = vec![is_code && !fence; line.len()];
+        let mut keep = vec![is_code && !fence_line; line.len()];
+        // Code in a quote: the quote markers are drawn as the quote bar, not as text.
+        if let Some(fence) = fence.or(after.fence).filter(|f| f.quotes > 0 && !inline) {
+            output.quote = true;
+            let rest = strip_quotes(&line[bom..], fence.quotes).unwrap_or(&line[bom..]);
+            keep[..line.len() - rest.len()].fill(false);
+        }
         let mut task_ranges = Vec::new();
         if !is_code {
             // Lists keep their bullets, numbering and indentation as layout cues.
             let leading = line.len() - trimmed.len();
             // Each line is parsed alone, so a nested list item or quote indented by 4 or more
             // columns would be indented code. Such lines are parsed without their indentation.
-            let parse_from = if list_marker(trimmed).is_some() || trimmed.starts_with('>') {
-                leading
+            let nested = list_marker(trimmed).is_some() || trimmed.starts_with('>');
+            let parse_from = if nested && !inline { leading } else { bom };
+            let prefix = if inline { INLINE_PREFIX } else { "" };
+            let parsed: Cow<str> = if inline {
+                format!("{prefix}{}", &line[parse_from..]).into()
             } else {
-                bom
+                line[parse_from..].into()
             };
             // Bytes of the list markers ("- ", "1. ") the parser found on this line.
             let mut markers: Vec<Range<usize>> = Vec::new();
@@ -310,12 +459,17 @@ fn present_with(
                 ..style
             };
             for (event, range) in Parser::new_ext(
-                &line[parse_from..],
+                &parsed,
                 Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
             )
             .into_offset_iter()
             {
-                let range = range.start + parse_from..range.end + parse_from;
+                // Text of the inline prefix is not in the line.
+                if range.end <= prefix.len() && !range.is_empty() {
+                    continue;
+                }
+                let range = range.start.max(prefix.len()) - prefix.len() + parse_from
+                    ..range.end.max(prefix.len()) - prefix.len() + parse_from;
                 match event {
                     Event::Start(tag) => match tag {
                         Tag::Strong => style.bold = true,
@@ -401,7 +555,7 @@ fn present_with(
                 keep[marker].fill(true);
             }
             // A table cell is inline text, so a cell that would open a fence is shown as it is.
-            if table_cell && fence_after(None, &line[bom..]).is_some() {
+            if table_cell && fence_open(&line[bom..]).is_some() {
                 keep.fill(true);
             }
             // Pipe lines that are not drawn as a table stay tidy monospace source.
@@ -530,11 +684,15 @@ pub fn column_widths<'a>(rows: impl Iterator<Item = &'a str>) -> Vec<usize> {
     for line in rows {
         let Some(row) = split_row(line) else { continue };
         for (k, cell) in row.cells.iter().enumerate() {
-            let width = present_with(&line[cell.clone()], 0, None, false, None, true).text.chars().count();
             if k == widths.len() {
-                widths.push(width);
-            } else {
-                widths[k] = widths[k].max(width);
+                widths.push(0);
+            }
+            // The shown text is never longer than the source, so a cell that is not longer
+            // than the column (in bytes, which is at least the char count) is not parsed.
+            let text = &line[cell.clone()];
+            if text.len() > widths[k] {
+                let shown = present_with(text, 0, None, false, Context::default(), false, true);
+                widths[k] = widths[k].max(shown.text.chars().count());
             }
         }
     }
@@ -580,7 +738,7 @@ pub fn present_table_row(line: &str, start: usize, kind: RowKind, widths: &[usiz
         push(&mut out, " ", plain, None);
         let mut used = 0;
         if kind != RowKind::Delimiter && !cell.is_empty() {
-            let shown = present_with(&line[cell.clone()], at(cell.start), None, false, None, true);
+            let shown = present_with(&line[cell.clone()], at(cell.start), None, false, Context::default(), false, true);
             let base = out.text.len();
             out.source.extend(shown.source[..shown.source.len() - 1].iter().map(|&(b, c)| (b + base, c)));
             for span in &shown.spans {
@@ -841,10 +999,10 @@ mod tests {
     #[test]
     fn inline_code_with_three_backticks_does_not_open_a_fence() {
         let blocks = index("```x``` more\n# head\n~~~a`b\n# code\n");
-        assert_eq!(blocks.lines[0].after, None);
+        assert_eq!(blocks.lines[0].after.fence, None);
         assert!(blocks.lines[1].heading.is_some());
         // A tilde fence may have a backtick in its info string.
-        assert_eq!(blocks.lines[2].after, Some(('~', 3)));
+        assert_eq!(blocks.lines[2].after.fence.map(|f| (f.marker, f.length)), Some(('~', 3)));
         assert!(blocks.lines[3].heading.is_none());
         assert_eq!(shown("```x``` more\n"), "x more\n");
     }
@@ -926,7 +1084,7 @@ mod tests {
             let mut joined = String::new();
             for (i, line) in text.split_inclusive('\n').enumerate() {
                 let before = blocks.lines[i].before;
-                joined += &present_in(line, 0, None, false, before.is_some(), before).text;
+                joined += &present_in(line, 0, None, false, Start::Line(before)).text;
             }
             let inner = text.split_inclusive('\n').skip(1).collect::<Vec<_>>();
             let inner: String = inner[..inner.len() - 1].concat();
@@ -936,7 +1094,7 @@ mod tests {
         // Without the open marker, a bare fence line still closes the block.
         assert_eq!(present("~~~\n", 0, None, false, true).text, "\n");
         assert_eq!(present("```js\n", 0, None, false, true).text, "```js\n");
-        assert_eq!(present_in("x```\n", 0, None, false, true, None).text, "x```\n");
+        assert_eq!(present_in("x```\n", 0, None, false, Start::Line(Context { fence: Some(UNKNOWN_FENCE), item: None })).text, "x```\n");
         // A tab makes the indentation 4 columns: not a fence.
         assert_eq!(shown("\t```js\n"), "\t```js\n");
         // A table cell is never a fence.
@@ -946,7 +1104,7 @@ mod tests {
     }
     #[test]
     fn preview_and_block_index_agree_on_code_lines() {
-        let alphabet = ["```", "~~~", "````", "`", "~", " ", "    ", "\t", "x", "# h", "- ", "\n", "\n", "\u{FEFF}"];
+        let alphabet = ["```", "~~~", "````", "`", "~", " ", "    ", "\t", "x", "# h", "- ", "> ", "1. ", "\n", "\n", "\u{FEFF}"];
         let mut seed = 99u64;
         for _ in 0..3000 {
             let mut text = String::new();
@@ -959,9 +1117,75 @@ mod tests {
             let mut joined = String::new();
             for (i, line) in text.split_inclusive('\n').enumerate() {
                 let before = blocks.lines[i].before;
-                joined += &present_in(line, 0, None, false, before.is_some(), before).text;
+                joined += &present_in(line, 0, None, false, Start::Line(before)).text;
             }
             assert_eq!(present(&text, 0, None, false, false).text, joined, "{text:?}");
+            // An index updated after an edit is the same as a new one.
+            let mut rope = Rope::from_str(&text);
+            let mut updated = blocks.clone();
+            let start = (seed >> 40) as usize % (rope.len_chars() + 1);
+            let end = (start + (seed >> 20) as usize % 6).min(rope.len_chars());
+            let inserted = alphabet[(seed >> 50) as usize % alphabet.len()];
+            rope.remove(start..end);
+            rope.insert(start, inserted);
+            let lines = rope.char_to_line(start)..rope.char_to_line(start + inserted.chars().count()) + 1;
+            updated.update_range(&rope, lines);
+            let fresh = index(&rope.to_string());
+            assert_eq!(updated.lines, fresh.lines, "{text:?} edited at {start}..{end} with {inserted:?}");
+            assert_eq!(updated.headings, fresh.headings, "{text:?} edited at {start}..{end} with {inserted:?}");
         }
+    }
+    #[test]
+    fn later_chunks_of_a_line_are_inline_text() {
+        let inside = |text: &str| present_in(text, 0, None, false, Start::Inside { code: false });
+        // Block markers at the start of the chunk stay text.
+        for text in ["# not a heading", "- not a list", "> not a quote", "1. not a list", "    not code", "[x]: http://y"] {
+            let shown = inside(text);
+            assert_eq!(shown.text, text);
+            assert!(!shown.quote && shown.spans.iter().all(|s| s.style == Style::default()), "{text:?}");
+        }
+        // Emphasis at the start of the chunk still works, and hits map to the source.
+        let shown = inside("**bold** and _it_ x\n");
+        assert_eq!(shown.text, "bold and it x\n");
+        assert!(shown.spans.iter().any(|s| s.style.bold && &shown.text[s.bytes.clone()] == "bold"));
+        assert!(shown.spans.iter().any(|s| s.style.italic && &shown.text[s.bytes.clone()] == "it"));
+        assert_eq!(shown.source_at(shown.text.find('x').unwrap()), "**bold** and _it_ ".len());
+        // A chunk of a code line is code, and a fence marker in it closes nothing.
+        let code = present_in("``` more", 0, None, false, Start::Inside { code: true });
+        assert_eq!(code.text, "``` more");
+        assert!(code.spans.iter().all(|s| s.style.code));
+    }
+    #[test]
+    fn fences_in_list_items_and_quotes_are_code() {
+        let names = |blocks: &BlockIndex| blocks.headings.values().map(|h| h.1.clone()).collect::<Vec<_>>();
+        // A fence indented to the content of a list item.
+        let list = index("- step\n    ```sh\n    # install\n\n    ```\n# after\n");
+        assert_eq!((1..6).map(|l| list.in_code(l)).collect::<Vec<_>>(), [false, true, true, true, false]);
+        assert_eq!(names(&list), ["after"]);
+        let nested = index("1. a\n   - b\n       ~~~\n       # x\n       ~~~\n");
+        assert!(nested.in_code(3) && nested.in_code(4) && names(&nested).is_empty());
+        // The fence ends with its list item.
+        let ended = index("- a\n    ```\n    code\nb\n# h\n");
+        assert!(ended.in_code(2) && !ended.in_code(3) && names(&ended) == ["h"]);
+        // Without a list item, an indented fence is indented code.
+        let plain = index("text\n    ```\n# h\n");
+        assert!(!plain.in_code(2) && names(&plain) == ["h"]);
+        let after_lazy = index("- a\nlazy\n    ```\n# h\n");
+        assert!(!after_lazy.in_code(3) && names(&after_lazy) == ["h"]);
+        // A fence in a quote ends at its closing fence or at the end of the quote.
+        let quote = index("> ```\n> # x\n>\n> ```\n# h\n");
+        assert!(quote.in_code(1) && quote.in_code(2) && quote.in_code(3) && !quote.in_code(4));
+        assert_eq!(names(&quote), ["h"]);
+        let short = index("> ```\n> code\nplain\n# h\n");
+        assert!(short.in_code(1) && !short.in_code(2) && names(&short) == ["h"]);
+        // Inside a fence, a quoted fence line is text, not the end of the fence.
+        let literal = index("```\n> ```\n# x\n```\n");
+        assert!(literal.in_code(2) && names(&literal).is_empty());
+        // The preview draws quoted code without its quote markers, with the quote bar.
+        let shown = present("> ```\n> let x;\n> ```\n", 0, None, false, false);
+        assert_eq!(shown.text, "\nlet x;\n\n");
+        assert!(shown.quote && shown.spans.iter().any(|s| s.style.code));
+        let shown = present("- step\n    ```\n    # x\n    ```\n", 0, None, false, false);
+        assert_eq!(shown.text, "- step\n\n    # x\n\n");
     }
 }
