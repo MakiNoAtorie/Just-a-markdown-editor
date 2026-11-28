@@ -186,11 +186,15 @@ pub struct App {
     find_preview: bool,
     hits: Vec<(Rect, Hit)>,
     pane_rects: Vec<(u64, Rect)>,
+    /// First visible tab of each pane's tab strip, so the strip moves only when needed.
+    tab_strips: HashMap<u64, usize>,
     drag: Option<Drag>,
     mouse: PhysicalPosition<f64>,
     modifiers: ModifiersState,
     clipboard: Clipboard,
     preedit: String,
+    /// Caret area of the input field that gets IME text, set while that field is painted.
+    ime_field: Option<Rect>,
     status: String,
     search_version: Arc<AtomicU64>,
     config_storage: Arc<LocalStorage>,
@@ -407,11 +411,13 @@ impl App {
             find_preview: true,
             hits: Vec::new(),
             pane_rects: Vec::new(),
+            tab_strips: HashMap::new(),
             drag: None,
             mouse: PhysicalPosition::new(0., 0.),
             modifiers: ModifiersState::empty(),
             clipboard: Clipboard::default(),
             preedit: String::new(),
+            ime_field: None,
             status: String::new(),
             search_version: Arc::new(AtomicU64::new(0)),
             config_storage,
@@ -661,8 +667,14 @@ impl App {
             let proxy = self.proxy.clone();
             let generation = self.generation;
             std::thread::spawn(move || {
-                let files = workspace::index(&*storage);
-                let _ = proxy.send_event(UserEvent::Files(generation, Arc::new(files)));
+                // A file opened from a drive root or a user folder makes that folder the
+                // workspace, so the walk is bounded and the status bar says when it stopped early.
+                let index = workspace::index_within(&storage, &workspace::IndexLimits::default());
+                let note = index.note();
+                let _ = proxy.send_event(UserEvent::Files(generation, Arc::new(index.files)));
+                if let Some(note) = note {
+                    let _ = proxy.send_event(UserEvent::Error(note));
+                }
             });
         }
     }
@@ -2889,7 +2901,7 @@ impl App {
             self.pane_rects.push((self.active_pane, center));
             self.dividers.clear();
         } else {
-            self.split.leaves(center, &mut self.pane_rects);
+            self.split.leaves(center, self.min_pane(), &mut self.pane_rects);
             self.dividers_for(center);
         }
         for (pane, rect) in self.pane_rects.clone() {
@@ -2911,30 +2923,7 @@ impl App {
                 palette,
             );
         }
-        if !self.preedit.is_empty() {
-            let preedit = self.preedit.clone();
-            let position = self
-                .active_id()
-                .and_then(|id| self.tabs.get(&id))
-                .and_then(|tab| {
-                    tab.view
-                        .caret(tab.document.cursor)
-                        .map(|(x, y)| (tab.view.rect.unwrap(), x, y))
-                });
-            if let Some((rect, x, y)) = position {
-                self.label(
-                    &preedit,
-                    Rect {
-                        x: rect.x + x as i32,
-                        y: rect.y + y as i32,
-                        width: 300,
-                        height: 32,
-                    },
-                    self.settings.font_size * self.scale,
-                    palette.accent,
-                );
-            }
-        }
+        self.paint_preedit(full, palette);
         self.paint_overlay(full, menubar as i32, palette);
         self.paint_popup(full, palette);
         self.paint_tooltip(full, palette);
@@ -2988,16 +2977,11 @@ impl App {
                 self.status = format!("Render failed: {error}");
             }
         }
-        if let Some(id) = self.active_id() {
-            let tab = &self.tabs[&id];
-            if let Some((x, y)) = tab.view.caret(tab.document.cursor) {
-                if let Some(rect) = tab.view.rect {
-                    window.set_ime_cursor_area(
-                        PhysicalPosition::new(rect.x as f64 + x as f64, rect.y as f64 + y as f64),
-                        LogicalSize::new(2., self.settings.font_size * 1.65),
-                    );
-                }
-            }
+        if let Some(area) = self.ime_area() {
+            window.set_ime_cursor_area(
+                PhysicalPosition::new(area.x, area.y),
+                winit::dpi::PhysicalSize::new(area.width, area.height),
+            );
         }
         if self.labels.len() > 2048 {
             self.labels.clear();

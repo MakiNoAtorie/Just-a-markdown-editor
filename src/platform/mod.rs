@@ -330,6 +330,42 @@ pub fn recycle(_: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "No Recycle Bin on this platform"))
 }
 
+/// Replaces the contents of `target` with the file `replacement` (on the same volume) and
+/// removes `replacement`. Unlike a rename, Windows keeps the attributes, security settings,
+/// alternate data streams and creation time of `target`. On a failure, the caller can still
+/// rename `replacement` to `target`: Windows either keeps both names, or has already removed
+/// `target` (error 1176). Other platforms return `Unsupported`.
+#[cfg(windows)]
+pub fn replace_file(target: &Path, replacement: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
+    };
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (target, replacement) = (wide(target), wide(replacement));
+    // Without the two flags, a file system that cannot copy every attribute or ACL refuses
+    // the whole save.
+    let replaced = unsafe {
+        ReplaceFileW(
+            target.as_ptr(),
+            replacement.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if replaced == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+#[cfg(not(windows))]
+pub fn replace_file(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "No replace call on this platform"))
+}
+
 pub fn data_directory() -> PathBuf {
     std::env::current_exe()
         .ok()

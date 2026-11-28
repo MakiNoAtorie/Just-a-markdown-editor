@@ -22,6 +22,8 @@ pub struct Entry {
     pub path: PathBuf,
     pub directory: bool,
     pub link: bool,
+    /// Has the Windows hidden or system attribute. Always false on other platforms.
+    pub hidden: bool,
 }
 
 pub struct LocalStorage {
@@ -91,6 +93,13 @@ impl LocalStorage {
         if target.is_symlink() {
             target = target.canonicalize()?;
         }
+        // A read-only file is not replaced: report it at once instead of retrying.
+        if fs::metadata(&target).is_ok_and(|m| m.permissions().readonly()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The file is read-only. Clear the read-only flag or use Save as.",
+            ));
+        }
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         // A fixed-length name keeps long file names under the 255-character component limit.
         let name = format!(".{}-{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
@@ -112,11 +121,13 @@ impl LocalStorage {
             // A short-lived reader or antivirus handle can delay replacement on Windows.
             let mut attempt = 0;
             loop {
-                match fs::rename(&temporary, &target) {
+                match replace(&temporary, &target) {
                     Err(error) if attempt < 4 && busy(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
                         attempt += 1;
                     }
+                    // The last try is a plain rename, in case only the Windows replace call is refused.
+                    Err(error) if busy(&error) => return fs::rename(&temporary, &target).map_err(|_| error),
                     result => return result,
                 }
             }
@@ -151,6 +162,7 @@ impl LocalStorage {
                     directory: entry.file_type()?.is_dir()
                         || fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
                     link: entry.file_type()?.is_symlink(),
+                    hidden: hidden_or_system(&entry),
                 })
             })
             .collect()
@@ -261,6 +273,23 @@ impl LocalStorage {
     }
 }
 
+/// Whether Windows marks the entry as hidden or as a system file, such as `AppData` or
+/// `System Volume Information`. The attributes come with the folder listing, so this does
+/// not read the disk again.
+fn hidden_or_system(entry: &fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+        entry.metadata().is_ok_and(|m| m.file_attributes() & HIDDEN_OR_SYSTEM != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        false
+    }
+}
+
 /// Refuses names that Windows cannot use, before a new file or folder gets that name.
 fn check_name(path: &Path) -> io::Result<()> {
     match name_problem(path) {
@@ -281,6 +310,24 @@ fn temporary_file(path: &Path) -> bool {
     };
     let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     number(process) && number(counter)
+}
+
+/// Moves `temporary` over `target`. An existing target is replaced with the Windows
+/// replace call, which keeps its attributes, security settings, streams and creation time.
+/// If that call is not available (another platform, or a file system that does not support
+/// it), a plain rename is used. Hard links to the old file are not kept in either case.
+fn replace(temporary: &Path, target: &Path) -> io::Result<()> {
+    if !target.exists() {
+        return fs::rename(temporary, target);
+    }
+    match crate::platform::replace_file(target, temporary) {
+        Err(error) if !busy(&error) => {
+            // Also when the replace call removed the target but could not move the new file
+            // into its place: the rename then puts the new file at the target path.
+            fs::rename(temporary, target)
+        }
+        result => result,
+    }
 }
 
 /// Whether a failed rename can work after a short wait. On Windows, a scanner or indexer
@@ -416,6 +463,50 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read_to_string(dir.path().join("big.md")).unwrap(), text);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn read_only_file_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStorage::new(dir.path().to_path_buf());
+        let file = dir.path().join("locked.md");
+        fs::write(&file, "old").unwrap();
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        let started = std::time::Instant::now();
+        let error = store.write(Path::new("locked.md"), &Rope::from_str("new")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("read-only"));
+        // No retry delay and no temporary file left behind.
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&file, permissions).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn save_keeps_windows_attributes() {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hidden.md");
+        fs::write(&file, "old").unwrap();
+        let marked = std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(&file)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !marked {
+            return;
+        }
+        LocalStorage::new(dir.path().to_path_buf())
+            .write(Path::new("hidden.md"), &Rope::from_str("new"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert_ne!(fs::metadata(&file).unwrap().file_attributes() & HIDDEN, 0);
     }
     #[test]
     fn long_file_name_saves() {
