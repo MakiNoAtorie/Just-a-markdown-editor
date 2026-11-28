@@ -4084,8 +4084,12 @@ impl ApplicationHandler<UserEvent> for App {
                         .map(|p| p.id),
                     _ => None,
                 });
+                let settings_step = self.s(16.);
                 if let Some(o) = self.overlay.as_mut().filter(|o| !o.docked()) {
-                    if o.kind != Kind::Settings {
+                    if o.kind == Kind::Settings {
+                        // Pixels here; painting clamps the value to the dialog's overflow.
+                        o.scroll = (o.scroll as i32 + rows * settings_step).max(0) as usize;
+                    } else {
                         let last = o.rows.len().saturating_sub(o.visible);
                         o.scroll = (o.scroll as i32 + rows).clamp(0, last as i32) as usize;
                     }

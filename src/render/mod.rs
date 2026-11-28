@@ -28,6 +28,8 @@ pub struct CpuRenderer {
     pixels: Vec<u32>,
     glyphs: SwashCache,
     dirty: Vec<Rect>,
+    /// When set, drawing only changes pixels inside this rect.
+    clip: Option<Rect>,
 }
 impl Default for CpuRenderer {
     fn default() -> Self {
@@ -37,14 +39,30 @@ impl Default for CpuRenderer {
             pixels: Vec::new(),
             glyphs: SwashCache::new(),
             dirty: Vec::new(),
+            clip: None,
         }
     }
 }
 impl CpuRenderer {
+    /// Limits all later drawing to `clip`, or removes the limit with `None`.
+    pub fn set_clip(&mut self, clip: Option<Rect>) {
+        self.clip = clip;
+    }
+    fn clipped(&self, rect: Rect) -> Rect {
+        match self.clip {
+            Some(clip) => rect.intersect(clip),
+            None => rect,
+        }
+    }
     /// Blends one pixel; `coverage` is 0.0-1.0.
     fn blend(&mut self, x: i32, y: i32, color: u32, coverage: f32) {
         if coverage <= 0. || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
+        }
+        if let Some(clip) = self.clip {
+            if x < clip.x || y < clip.y || x >= clip.x + clip.width as i32 || y >= clip.y + clip.height as i32 {
+                return;
+            }
         }
         let pixel = &mut self.pixels[y as usize * self.width as usize + x as usize];
         *pixel = theme::mix(*pixel, color, coverage);
@@ -64,6 +82,10 @@ impl CpuRenderer {
         }
     }
     pub fn fill(&mut self, rect: Rect, color: u32) {
+        let rect = self.clipped(rect);
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
         let left = rect.x.max(0).min(self.width as i32) as usize;
         let right = (rect.x + rect.width as i32).max(0).min(self.width as i32) as usize;
         let top = rect.y.max(0).min(self.height as i32) as usize;
@@ -77,6 +99,10 @@ impl CpuRenderer {
         self.dirty.push(rect);
     }
     pub fn text(&mut self, fonts: &mut FontSystem, buffer: &mut Buffer, x: i32, y: i32, clip: Rect) {
+        let clip = self.clipped(clip);
+        if clip.width == 0 || clip.height == 0 {
+            return;
+        }
         self.dirty.push(clip);
         let width = self.width as i32;
         let height = self.height as i32;
@@ -173,7 +199,7 @@ impl CpuRenderer {
     }
     /// Blends `color` over `rect` (alpha 0-255); used to dim the window behind dialogs.
     pub fn shade(&mut self, rect: Rect, color: u32, alpha: u32) {
-        let clipped = rect.intersect(Rect {
+        let clipped = self.clipped(rect).intersect(Rect {
             x: 0,
             y: 0,
             width: self.width,
@@ -270,5 +296,27 @@ mod tests {
         renderer.shade(Rect { x: 90, y: 40, width: 30, height: 30 }, 0, 255);
         assert_eq!(renderer.pixels[45 * 100 + 95], 0);
         assert_eq!(renderer.pixels[45 * 100 + 89], 0xff_ff_ff);
+    }
+
+    #[test]
+    fn clip_limits_fill_round_and_shade() {
+        let mut renderer = renderer();
+        renderer.pixels.fill(0xff_ff_ff);
+        renderer.set_clip(Some(Rect { x: 10, y: 10, width: 20, height: 10 }));
+        renderer.fill(Rect { x: 0, y: 0, width: 100, height: 50 }, 0x11_11_11);
+        renderer.fill_round(Rect { x: 0, y: 0, width: 100, height: 50 }, 8, 0x22_22_22);
+        renderer.shade(Rect { x: 0, y: 0, width: 100, height: 50 }, 0, 255);
+        // A fill wholly outside the clip changes nothing.
+        renderer.fill(Rect { x: 50, y: 30, width: 10, height: 10 }, 0x33_33_33);
+        renderer.set_clip(None);
+        for y in 0..50 {
+            for x in 0..100 {
+                let inside = (10..30).contains(&x) && (10..20).contains(&y);
+                let pixel = renderer.pixels[y * 100 + x];
+                assert_eq!(pixel == 0xff_ff_ff, !inside, "pixel {x},{y}");
+            }
+        }
+        renderer.fill(Rect { x: 0, y: 0, width: 1, height: 1 }, 0);
+        assert_eq!(renderer.pixels[0], 0);
     }
 }

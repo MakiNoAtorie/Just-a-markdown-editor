@@ -1572,7 +1572,22 @@ Type a different folder path to move it as well.", base(old)),
         self.button("×", close, Hit::Do(Act::Dismiss), Look::Plain, p);
         y += self.s(46.);
         self.renderer.fill(Rect { x: rect.x + 1, y, width: rect.width - 2, height: 1 }, p.border);
-        y += self.s(4.);
+        let foot = Rect { x: rect.x + pad, y: rect.y + rect.height as i32 - self.s(52.), width: rect.width - pad as u32 * 2, height: self.su(34.) };
+        let foot_line = foot.y - self.s(10.);
+        // The rows scroll between the header line and the footer line when the window is short.
+        let body = Rect { x: rect.x + 1, y: y + 1, width: rect.width - 2, height: (foot_line - y - 1).max(0) as u32 };
+        let content = self.s(10.) + 3 * heading + 8 * base + 3 * (base + extra);
+        let max_scroll = (content - body.height as i32).max(0);
+        let scroll = match self.overlay.as_mut() {
+            Some(overlay) => {
+                overlay.scroll = overlay.scroll.min(max_scroll as usize);
+                overlay.scroll as i32
+            }
+            None => 0,
+        };
+        y += self.s(4.) - scroll;
+        self.renderer.set_clip(Some(body));
+        let first_hit = self.hits.len();
         let right = rect.x + rect.width as i32 - pad;
         let inner_width = rect.width - pad as u32 * 2;
         let left = rect.x + pad;
@@ -1669,9 +1684,23 @@ Type a different folder path to move it as well.", base(old)),
         let by = label(self, y, base, "Keyboard shortcuts", None);
         let button = Rect { x: right - self.s(140.), y: by, width: self.su(140.), height: control_height };
         self.button("Customize…", button, Hit::Do(Act::Run(Command::Keymap)), Look::Outline, p);
+        self.renderer.set_clip(None);
+        // Rows scrolled out of view must not take clicks meant for the header or footer.
+        let rows = self.hits.split_off(first_hit);
+        self.hits.extend(
+            rows.into_iter()
+                .map(|(hit_rect, hit)| (hit_rect.intersect(body), hit))
+                .filter(|(hit_rect, _)| hit_rect.width > 0 && hit_rect.height > 0),
+        );
+        if max_scroll > 0 {
+            let track = body.height as i32;
+            let thumb = (track * track / content.max(1)).max(self.s(24.)).min(track);
+            let thumb_y = body.y + scroll * (track - thumb) / max_scroll;
+            let bar = Rect { x: body.x + body.width as i32 - self.s(7.), y: thumb_y, width: self.su(4.), height: thumb as u32 };
+            self.renderer.fill_round(bar, bar.width / 2, mix(p.border, p.text, 0.25));
+        }
 
-        let foot = Rect { x: rect.x + pad, y: rect.y + rect.height as i32 - self.s(52.), width: rect.width - pad as u32 * 2, height: self.su(34.) };
-        self.renderer.fill(Rect { x: rect.x + 1, y: foot.y - self.s(10.), width: rect.width - 2, height: 1 }, p.border);
+        self.renderer.fill(Rect { x: rect.x + 1, y: foot_line, width: rect.width - 2, height: 1 }, p.border);
         self.put("Changes apply immediately and are saved to settings.toml.", foot, 11.5, p.muted, Face::Normal, Align::Left);
         let done = Rect { x: right - self.s(90.), width: self.su(90.), ..foot };
         self.button("Done", done, Hit::Do(Act::Dismiss), Look::Primary, p);
