@@ -3295,6 +3295,12 @@ impl App {
             Command::Focus => {
                 if let Some(window) = &self.window {
                     let focus = window.fullscreen().is_none();
+                    // macOS full screen hides the title bar itself, so keep the decorations.
+                    // If the user leaves full screen with fn+F, a window without decorations
+                    // stays borderless. Then winit's `is_maximized` changes the window style
+                    // for a moment, which sends a move event, which calls `is_maximized`
+                    // again: the app loops and stops answering.
+                    #[cfg(not(target_os = "macos"))]
                     window.set_decorations(!focus);
                     window.set_fullscreen(if focus {
                         Some(Fullscreen::Borderless(None))
