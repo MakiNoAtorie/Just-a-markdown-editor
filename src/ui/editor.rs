@@ -7,8 +7,10 @@ use crate::{
     render::{self, CpuRenderer, Rect},
 };
 use cosmic_text::{
-    Attrs, BidiParagraphs, Buffer, Cursor, Family, FontSystem, Metrics, Motion, Shaping, Weight, Wrap,
+    Attrs, BidiParagraphs, Buffer, Cursor, Family, FontSystem, LayoutRun, Metrics, Motion, Shaping,
+    Weight, Wrap,
 };
+use ropey::Rope;
 use std::collections::VecDeque;
 
 const CHUNK: usize = 512;
@@ -42,15 +44,46 @@ impl Tile {
                 .preview
                 .source_at(self.line_bytes.get(cursor.line).copied().unwrap_or(0) + cursor.index)
     }
-    pub fn caret(&self, source: usize) -> Option<(f32, f32)> {
+    /// Caret position relative to the tile top.
+    ///
+    /// At a soft wrap, one index is both the end of a row and the start of the next row.
+    /// The caret goes on the next row, where typed text appears. `Buffer::cursor_position`
+    /// gives the first row that matches, so it is used only for the end of the last row.
+    fn caret_offset(&self, source: usize) -> Option<(f32, f32)> {
+        let cursor = self.display_cursor(source);
+        let on_row = |run: &LayoutRun| {
+            run.line_i == cursor.line
+                && (run.glyphs.is_empty()
+                    || run.glyphs.iter().any(|g| g.start <= cursor.index && cursor.index < g.end))
+        };
         self.buffer
-            .cursor_position(&self.display_cursor(source))
-            .map(|(x, y)| (x, self.y + y))
+            .layout_runs()
+            .filter(on_row)
+            .find_map(|run| run.cursor_position(&cursor).map(|x| (x, run.line_top)))
+            .or_else(|| self.buffer.cursor_position(&cursor))
     }
+    pub fn caret(&self, source: usize) -> Option<(f32, f32)> {
+        self.caret_offset(source).map(|(x, y)| (x, self.y + y))
+    }
+    /// True when `source` is inside this tile or at its end.
+    fn holds(&self, source: usize) -> bool {
+        source >= self.start && source <= self.start + self.preview.end
+    }
+}
+/// The index just after the last space or tab in the 64 chars before `at`, not below `floor`.
+/// Returns `at` when there is none. Used to start or end a chunk at a word, not inside one.
+fn after_space(text: &Rope, at: usize, floor: usize) -> usize {
+    let low = at.saturating_sub(64).max(floor);
+    (low..at)
+        .rev()
+        .find(|&i| matches!(text.char(i), ' ' | '\t'))
+        .map_or(at, |i| i + 1)
 }
 /// The table (or run of pipe lines that is not one) around the last line asked about.
 struct TableScan {
     revision: u64,
+    /// Text length at scan time; a streamed chunk adds text without a new revision.
+    len: usize,
     rows: std::ops::Range<usize>,
     /// Header line, delimiter line and column widths.
     found: Option<(usize, usize, Vec<usize>)>,
@@ -67,8 +100,8 @@ pub struct EditorView {
     vertical: Option<(usize, u64)>,
     palette: render::theme::Palette,
     history: Vec<usize>,
-    /// Top and revision after the last scroll; `history` is valid only while both match.
-    scrolled: (usize, u64),
+    /// Top, revision and text length after the last scroll; `history` is valid only while all match.
+    scrolled: (usize, u64, usize),
     /// Sorted char ranges to tint, e.g. every match of the find bar.
     pub highlights: Vec<(usize, usize)>,
     /// Scroll the caret into view on the next layout, when the tiles match the text.
@@ -161,7 +194,9 @@ impl EditorView {
         let fresh = self
             .table
             .as_ref()
-            .is_some_and(|t| t.revision == doc.revision && t.rows.contains(&line));
+            .is_some_and(|t| {
+                t.revision == doc.revision && t.len == doc.text.len_chars() && t.rows.contains(&line)
+            });
         if !fresh {
             let pipes = |l: usize| {
                 let text = doc.text.line(l);
@@ -189,7 +224,12 @@ impl EditorView {
                     let rows = rows.filter(|&(i, _)| i + 1 >= d && i != d).map(|(_, l)| l.as_str());
                     (first + d - 1, first + d, markdown::column_widths(rows))
                 });
-            self.table = Some(TableScan { revision: doc.revision, rows: first..last + 1, found });
+            self.table = Some(TableScan {
+                revision: doc.revision,
+                len: doc.text.len_chars(),
+                rows: first..last + 1,
+                found,
+            });
         }
         let scan = self.table.as_ref()?;
         let (header, delimiter, widths) = scan.found.as_ref()?;
@@ -202,16 +242,28 @@ impl EditorView {
         };
         Some((kind, widths.clone()))
     }
+    /// Drops the cached layout and every state that belongs to the old text.
+    /// Called after a settings change and when the Document is replaced, for example by a reload.
+    /// A new Document starts again at revision 0, so revision keys alone cannot see the change.
     pub fn clear_cache(&mut self) {
         self.tiles.clear();
         self.cache.clear();
+        self.table = None;
+        self.history.clear();
+        self.vertical = None;
+        self.desired_x = None;
     }
-    pub(crate) fn caret(&self, cursor: usize) -> Option<(f32, f32)> {
-        // A caret at a line start is also the end of the previous tile, which has no row for it.
+    /// The tile that draws the caret for `cursor`.
+    /// A caret at a tile boundary is also at the end of the previous tile. The later tile wins:
+    /// at a line start the previous tile has no row for it, and in a long line split into chunks
+    /// the caret goes to the start of the next chunk, like at a soft wrap.
+    fn caret_tile(&self, cursor: usize) -> Option<usize> {
         self.tiles
             .iter()
-            .filter(|t| cursor >= t.start && cursor <= t.start + t.preview.end)
-            .find_map(|t| t.caret(cursor))
+            .rposition(|t| t.holds(cursor) && t.caret_offset(cursor).is_some())
+    }
+    pub(crate) fn caret(&self, cursor: usize) -> Option<(f32, f32)> {
+        self.tiles[self.caret_tile(cursor)?].caret(cursor)
     }
     pub fn layout(
         &mut self,
@@ -222,11 +274,11 @@ impl EditorView {
         rect: Rect,
     ) {
         self.fill(doc, blocks, settings, fonts, rect);
-        let reveal = std::mem::take(&mut self.reveal);
+        if std::mem::take(&mut self.reveal) {
+            // Typewriter mode also needs this: it can only center a caret that is in the tiles.
+            self.reveal_caret(doc, blocks, settings, fonts, rect);
+        }
         if !settings.typewriter {
-            if reveal {
-                self.reveal_caret(doc, blocks, settings, fonts, rect);
-            }
             return;
         }
         let middle = rect.height as f32 * 0.5;
@@ -277,6 +329,10 @@ impl EditorView {
                 doc.text.len_chars()
             };
             let mut end = (start + CHUNK).min(line_end);
+            if end < line_end {
+                // Cut a long line after a space, so no word is split over two rows.
+                end = after_space(&doc.text, end, start);
+            }
             // Don't split a CRLF pair between virtual chunks.
             if end > start
                 && end < doc.text.len_chars()
@@ -394,7 +450,8 @@ impl EditorView {
             self.palette.background,
         );
         let selection = doc.selection();
-        for tile in &mut self.tiles {
+        let caret_tile = self.caret_tile(doc.cursor);
+        for (index, tile) in self.tiles.iter_mut().enumerate() {
             if tile.code {
                 renderer.fill(
                     Rect {
@@ -540,9 +597,8 @@ impl EditorView {
                 rect.y + tile.y as i32,
                 rect,
             );
-            if doc.cursor >= tile.start && doc.cursor <= tile.start + tile.preview.end {
-                let cursor = tile.display_cursor(doc.cursor);
-                if let Some((x, y)) = tile.buffer.cursor_position(&cursor) {
+            if caret_tile == Some(index) {
+                if let Some((x, y)) = tile.caret_offset(doc.cursor) {
                     let y = rect.y + tile.y as i32 + y as i32;
                     if y < rect.y + rect.height as i32 {
                         renderer.fill(
@@ -601,6 +657,9 @@ impl EditorView {
         if self.vertical != Some((doc.cursor, doc.revision)) {
             self.desired_x = None;
         }
+        // The first scroll is one row, so the text does not jump. A later one is larger, because
+        // a row can be shorter than a line (a table rule) or the scroll up can be short.
+        let mut step = 1;
         for attempt in 0..3 {
             let position = self.caret(doc.cursor);
             if let Some((x, y)) = position {
@@ -627,7 +686,8 @@ impl EditorView {
                     // The caret is off screen: show it first, then move from it.
                     self.ensure_cursor();
                 } else {
-                    self.scroll(doc, if down { 4 } else { -4 });
+                    self.scroll(doc, if down { step } else { -step });
+                    step = 4;
                 }
                 self.layout(doc, blocks, settings, fonts, rect);
             }
@@ -636,7 +696,10 @@ impl EditorView {
         self.vertical = Some((doc.cursor, doc.revision));
     }
     pub fn scroll(&mut self, doc: &Document, rows: i32) {
-        if self.scrolled != (self.top, doc.revision) {
+        let len = doc.text.len_chars();
+        // `top` can be past the end: the text got shorter, or a restored file is still loading.
+        self.top = self.top.min(len);
+        if self.scrolled != (self.top, doc.revision, len) {
             self.history.clear();
         }
         if rows > 0 {
@@ -654,7 +717,8 @@ impl EditorView {
             }
             starts.sort_unstable();
             starts.dedup();
-            for start in starts.into_iter().skip(1).take(rows as usize) {
+            // The tiles can be from the frame before an edit that made the text shorter.
+            for start in starts.into_iter().skip(1).take(rows as usize).filter(|&s| s <= len) {
                 self.history.push(self.top);
                 self.top = start;
             }
@@ -664,19 +728,26 @@ impl EditorView {
         } else if !self.history.is_empty() {
             for _ in 0..-rows {
                 if let Some(top) = self.history.pop() {
-                    self.top = top.min(doc.text.len_chars());
+                    self.top = top.min(len);
                 }
             }
-        } else {
+        } else if rows < 0 {
             let line = doc.text.char_to_line(self.top);
             let start = doc.text.line_to_char(line);
-            if self.top > start {
-                self.top = self.top.saturating_sub((-rows as usize) * 70).max(start);
+            if self.top > start + CHUNK {
+                // Deep in a long line the row starts above `top` are not known. Step back about
+                // 70 chars per row and start at a word, so the first row does not start mid-word.
+                let back = self.top.saturating_sub(rows.unsigned_abs() as usize * 70).max(start);
+                self.top = after_space(&doc.text, back, start);
+            } else if self.top > start {
+                // The line start is the only known row start above `top`. Starting there
+                // keeps the wrap of the paragraph as it is.
+                self.top = start;
             } else {
-                self.top = doc.text.line_to_char(line.saturating_sub(-rows as usize));
+                self.top = doc.text.line_to_char(line.saturating_sub(rows.unsigned_abs() as usize));
             }
         }
-        self.scrolled = (self.top, doc.revision);
+        self.scrolled = (self.top, doc.revision, len);
     }
     /// Asks the next layout to scroll the caret into view; the current tiles may predate the edit.
     pub fn ensure_cursor(&mut self) {
@@ -694,6 +765,8 @@ impl EditorView {
         let row = settings.font_size * 1.65;
         let height = rect.height as f32;
         let screen = (height / row).max(1.) as usize;
+        // `top` can be past the end after an edit that made the text shorter.
+        self.top = self.top.min(doc.text.len_chars());
         let line = doc.text.char_to_line(doc.cursor);
         let last_line = |view: &Self| view.tiles.last().map_or(line, |t| doc.text.char_to_line(t.start));
         let above = doc.cursor < self.top;
@@ -705,7 +778,7 @@ impl EditorView {
             let context = if above && top_line - line <= screen { 0 } else { screen / 3 };
             let line_start = doc.text.line_to_char(line);
             self.top = if doc.cursor - line_start > CHUNK {
-                doc.cursor.saturating_sub(160)
+                after_space(&doc.text, doc.cursor.saturating_sub(160), line_start)
             } else {
                 doc.text.line_to_char(line.saturating_sub(context))
             };
@@ -870,5 +943,228 @@ mod tests {
         view.scroll(&doc, 1);
         view.scroll(&doc, -1);
         assert_eq!(view.top, 0);
+    }
+    /// A view of `text` for an 800 x 600 pane, with the cursor at `cursor`.
+    fn view_of(text: &str, cursor: usize) -> (Document, BlockIndex, Settings, EditorView, Rect) {
+        let mut doc = Document::new(Rope::from_str(text));
+        doc.select(cursor, false);
+        let mut blocks = BlockIndex::default();
+        blocks.update_range(&doc.text, 0..doc.text.len_lines());
+        let rect = Rect { x: 0, y: 0, width: 800, height: 600 };
+        (doc, blocks, Settings::default(), EditorView::default(), rect)
+    }
+    fn numbered_lines(count: usize) -> String {
+        (0..count).map(|i| format!("line {i} some text here\n")).collect()
+    }
+    #[test]
+    fn select_all_and_delete_after_scrolling_does_not_panic() {
+        let (mut doc, blocks, settings, mut view, rect) = view_of(&numbered_lines(2000), 30010);
+        view.top = 30000;
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            doc.anchor = 0;
+            doc.cursor = doc.text.len_chars();
+            doc.insert("");
+            view.ensure_cursor();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+        });
+        assert_eq!(view.top, 0);
+    }
+    #[test]
+    fn replace_all_that_shortens_the_text_does_not_panic() {
+        let text = numbered_lines(2000);
+        let (mut doc, blocks, settings, mut view, rect) = view_of(&text, text.len() - 10);
+        view.top = text.len() - 300;
+        let shorter = text.replace(" some text here", "");
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            // Replace All replaces the whole text and puts the cursor at the new end.
+            doc.replace_rope(0..doc.text.len_chars(), Rope::from_str(&shorter));
+            view.ensure_cursor();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+        });
+        assert!(view.top <= doc.text.len_chars());
+        assert!(view.caret(doc.cursor).is_some());
+    }
+    #[test]
+    fn a_restored_top_waits_for_the_text_and_scrolling_while_loading_does_not_panic() {
+        let text = numbered_lines(2000);
+        let saved_top = text.len() / 2;
+        let (mut doc, blocks, settings, mut view, rect) = view_of("", 0);
+        view.top = saved_top;
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            // Frames drawn before the text arrives must keep the restored position.
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            doc.append_loaded(Rope::from_str(&text[..1000]));
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert_eq!(view.top, saved_top);
+            doc.append_loaded(Rope::from_str(&text[1000..]));
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert_eq!(view.tiles[0].start, saved_top);
+            // Wheel, PageUp and Up/Down while the text is shorter than `top`.
+            let (mut doc, blocks, settings, mut view, rect) = view_of(&text[..1000], 0);
+            view.top = saved_top;
+            view.scroll(&doc, -3);
+            assert!(view.top <= doc.text.len_chars());
+            view.top = saved_top;
+            view.scroll(&doc, -18);
+            view.top = saved_top;
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            view.motion(&mut doc, &blocks, &settings, fonts, Motion::Down, false);
+            view.ensure_cursor();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+        });
+    }
+    #[test]
+    fn scroll_down_with_tiles_from_a_longer_text_keeps_top_in_the_text() {
+        let text = numbered_lines(200);
+        let (mut doc, blocks, settings, mut view, rect) = view_of(&text, 0);
+        FONTS.with(|fonts| view.layout(&doc, &blocks, &settings, &mut fonts.borrow_mut(), rect));
+        doc.anchor = 0;
+        doc.cursor = doc.text.len_chars();
+        doc.insert("x");
+        // PageDown before the next frame uses the tiles of the old text.
+        view.scroll(&doc, 18);
+        assert!(view.top <= doc.text.len_chars());
+    }
+    #[test]
+    fn a_new_document_or_a_streamed_chunk_gets_a_new_table_scan() {
+        use RowKind::*;
+        let first = "| a | b |\n|---|---|\n| 1 | 2 |\n\nx";
+        let (doc, blocks, settings, mut view, rect) = view_of(first, first.len());
+        let kinds = |view: &EditorView| view.tiles.iter().map(|t| t.preview.row).collect::<Vec<_>>();
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert_eq!(kinds(&view)[..3], [Some(Header), Some(Delimiter), Some(Last)]);
+            // A reload makes a new Document with the same length and revision 0.
+            let second = "| a | b |\n| 1 | 2 |\n|---|---|\n\nx";
+            let (doc, blocks, ..) = view_of(second, second.len());
+            view.clear_cache();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert_eq!(kinds(&view)[..3], [None, Some(Header), Some(Delimiter)]);
+            // A file that streams in: the delimiter arrives in a later chunk.
+            let (mut doc, mut blocks, settings, mut view, rect) = view_of("x\n| a | b |\n", 0);
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            doc.append_loaded(Rope::from_str("|---|---|\n| 1 | 2 |\n"));
+            blocks.update_range(&doc.text, 0..doc.text.len_lines());
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert_eq!(kinds(&view)[..4], [None, Some(Header), Some(Delimiter), Some(Last)]);
+        });
+    }
+    #[test]
+    fn typewriter_mode_scrolls_to_a_caret_that_jumps_off_screen() {
+        let (mut doc, blocks, mut settings, mut view, rect) = view_of(&numbered_lines(2000), 0);
+        settings.typewriter = true;
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            // Ctrl+End
+            doc.select(doc.text.len_chars() - 5, false);
+            view.ensure_cursor();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+        });
+        let (_, y) = view.caret(doc.cursor).expect("the caret is in view");
+        assert!((0. ..rect.height as f32).contains(&y), "caret y is {y}");
+    }
+    #[test]
+    fn typewriter_up_in_a_long_paragraph_keeps_the_caret_centered() {
+        let paragraph = "word ".repeat(100) + "\n";
+        let text = numbered_lines(30) + &paragraph + &numbered_lines(30);
+        let para = numbered_lines(30).len();
+        for width in [200, 300, 800] {
+            let (mut doc, blocks, mut settings, mut view, mut rect) = view_of(&text, para + 480);
+            settings.typewriter = true;
+            rect.width = width;
+            FONTS.with(|fonts| {
+                let fonts = &mut fonts.borrow_mut();
+                view.ensure_cursor();
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                doc.insert("x");
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                for step in 0..25 {
+                    view.motion(&mut doc, &blocks, &settings, fonts, Motion::Up, false);
+                    view.ensure_cursor();
+                    view.layout(&doc, &blocks, &settings, fonts, rect);
+                    let y = view.caret(doc.cursor).map(|(_, y)| y);
+                    let centered = y.is_some_and(|y| (y - 300.).abs() < 40.);
+                    assert!(centered, "width {width} step {step} y {y:?}");
+                }
+            });
+        }
+    }
+    #[test]
+    fn down_on_the_last_visible_row_scrolls_one_row() {
+        let (mut doc, blocks, settings, mut view, mut rect) = view_of(&numbered_lines(100), 0);
+        let row = settings.font_size * 1.65;
+        rect.height = (row * 10.) as u32;
+        let line_9 = doc.text.line_to_char(9);
+        doc.select(line_9, false);
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            view.motion(&mut doc, &blocks, &settings, fonts, Motion::Down, false);
+        });
+        assert_eq!(doc.text.char_to_line(doc.cursor), 10);
+        assert_eq!(doc.text.char_to_line(view.top), 1);
+    }
+    #[test]
+    fn the_caret_at_a_soft_wrap_is_drawn_at_the_start_of_the_next_row() {
+        // cosmic-text drops the space at a wrap between words, so the problem shows only when a
+        // row breaks inside a word: a long word or URL, or CJK text.
+        let text = "abcdefghij".repeat(10) + "\nend";
+        let (doc, blocks, settings, mut view, mut rect) = view_of(&text, text.len());
+        rect.width = 300;
+        let row = settings.font_size * 1.65;
+        FONTS.with(|fonts| view.layout(&doc, &blocks, &settings, &mut fonts.borrow_mut(), rect));
+        assert!(view.tiles[0].height > row * 2., "the word wraps");
+        // A click at the left edge of the second row gives the index that ends the first row.
+        let start = view.hit(1., row * 1.5).unwrap();
+        assert!(start > 0 && start < 100);
+        let (x, y) = view.caret(start).unwrap();
+        assert!((y - row).abs() < 0.5 && x < 2., "caret at ({x}, {y})");
+    }
+    #[test]
+    fn long_lines_are_cut_after_a_space_and_show_one_caret() {
+        let text = "abcdefghi ".repeat(120);
+        let (doc, blocks, settings, mut view, mut rect) = view_of(&text, 0);
+        rect.width = 20000;
+        FONTS.with(|fonts| view.layout(&doc, &blocks, &settings, &mut fonts.borrow_mut(), rect));
+        assert!(view.tiles.len() >= 3);
+        let first = &view.tiles[0];
+        assert!(first.source.len() <= CHUNK && first.source.ends_with(' '), "{:?}", first.source);
+        // The boundary index is the end of tile 0 and the start of tile 1: only tile 1 shows it.
+        let boundary = view.tiles[1].start;
+        assert_eq!(boundary, first.source.chars().count());
+        assert_eq!(view.caret_tile(boundary), Some(1));
+        assert_eq!(view.caret(boundary).map(|(_, y)| y), Some(view.tiles[1].y));
+    }
+    #[test]
+    fn scroll_up_without_history_starts_at_a_row_start() {
+        let paragraph = "word ".repeat(80) + "\n";
+        let text = numbered_lines(3) + &paragraph + &numbered_lines(40);
+        let (mut doc, blocks, settings, mut view, mut rect) = view_of(&text, 0);
+        rect.width = 300;
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            // Scroll into the paragraph, then edit, which drops the scroll history.
+            view.scroll(&doc, 6);
+            let paragraph_start = doc.text.line_to_char(3);
+            assert!(view.top > paragraph_start);
+            doc.select(doc.text.len_chars(), false);
+            doc.insert("x");
+            view.scroll(&doc, -1);
+            assert_eq!(view.top, paragraph_start);
+            // Deep in a line longer than one chunk, the new top is a word start.
+            let long = "word ".repeat(400);
+            let (doc, ..) = view_of(&long, 0);
+            view.top = 1502;
+            view.scroll(&doc, -1);
+            assert!(view.top < 1502 && long[..view.top].ends_with(' '), "top is {}", view.top);
+        });
     }
 }
