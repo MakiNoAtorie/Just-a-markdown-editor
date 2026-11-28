@@ -84,7 +84,9 @@ impl Document {
         self.state != self.saved_state
     }
     pub fn mark_saved(&mut self, revision: u64, snapshot: Rope) {
-        self.saved_state = self.states.get(&revision).copied().unwrap_or(revision);
+        // A revision that left the history cannot be matched. An unreachable state keeps the
+        // document dirty, so it is saved again, and it is never shown as clean by mistake.
+        self.saved_state = self.states.get(&revision).copied().unwrap_or(u64::MAX);
         self.saved = snapshot;
     }
     pub fn saved_snapshot(&self) -> Rope {
@@ -104,9 +106,11 @@ impl Document {
         self.replace_rope(range, Rope::from_str(text));
     }
     pub fn replace_rope(&mut self, range: Range<usize>, inserted: Rope) {
-        // A stale or reversed range must not panic: the app aborts on panic and would lose edits.
-        let end = range.end.min(self.text.len_chars());
-        let range = range.start.min(end)..end;
+        // A stale or reversed range must not panic (the app aborts on panic and would lose
+        // edits). It must not write text at a wrong place either, so the edit is skipped.
+        if range.start > range.end || range.end > self.text.len_chars() {
+            return;
+        }
         let changed_line = self.text.char_to_line(range.start);
         let before = (self.cursor, self.anchor);
         let removed = self.text.slice(range.clone()).into();
@@ -391,8 +395,12 @@ impl Document {
         // selection), or the closing mark lands on the next line and the mark is void.
         // A block opening (with a line break) wraps the whole selection.
         let mut trail = 0;
-        if !opening.contains('\n') && range.len() > 1 && self.text.char(range.end - 1) == '\n' {
-            trail = if range.len() > 2 && self.text.char(range.end - 2) == '\r' { 2 } else { 1 };
+        if !opening.contains('\n') && range.end > range.start && self.text.char(range.end - 1) == '\n' {
+            trail = if range.len() > 1 && self.text.char(range.end - 2) == '\r' { 2 } else { 1 };
+            // A selection that is only a line break is wrapped as it is.
+            if trail == range.len() {
+                trail = 0;
+            }
         }
         let body = range.start..range.end - trail;
         let length = body.len();
@@ -725,15 +733,13 @@ mod tests {
     fn replace_clamps_a_stale_range() {
         let mut doc = Document::new(Rope::from_str("abc"));
         doc.replace(2..99, "X");
-        assert_eq!(doc.text.to_string(), "abX");
         doc.replace(50..60, "!");
-        assert_eq!(doc.text.to_string(), "abX!");
         doc.replace(3..1, "?");
-        assert_eq!(doc.text.to_string(), "a?bX!");
-        doc.undo();
-        doc.undo();
-        doc.undo();
         assert_eq!(doc.text.to_string(), "abc");
+        assert_eq!(doc.revision, 0);
+        assert!(!doc.dirty());
+        doc.replace(1..3, "X");
+        assert_eq!(doc.text.to_string(), "aX");
     }
     #[test]
     fn undo_of_backspace_and_delete_restores_a_caret() {
@@ -799,6 +805,9 @@ mod tests {
         let mut doc = doc_at("a\nb", 1, 2);
         doc.surround("*", "*");
         assert_eq!(doc.text.to_string(), "a*\n*b");
+        let mut doc = doc_at("a\r\nb", 1, 3);
+        doc.surround("*", "*");
+        assert_eq!(doc.text.to_string(), "a*\r\n*b");
     }
     #[test]
     fn line_prefix_keeps_caret_and_selection() {
@@ -898,5 +907,8 @@ mod tests {
         let revision = doc.revision;
         doc.mark_saved(revision, doc.text.clone());
         assert!(!doc.dirty());
+        // A save that reports a revision from long ago keeps the document dirty.
+        doc.mark_saved(1, doc.text.clone());
+        assert!(doc.dirty());
     }
 }
