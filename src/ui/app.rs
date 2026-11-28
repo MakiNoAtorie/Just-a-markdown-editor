@@ -158,6 +158,8 @@ pub struct App {
     root: Option<PathBuf>,
     storage: Option<Arc<LocalStorage>>,
     watcher: Option<notify::RecommendedWatcher>,
+    /// Workspace watcher events waiting for one batched refresh in `autosave`.
+    changes: Option<workspace::ChangeBatch>,
     generation: u64,
     tree: BTreeMap<PathBuf, Vec<Entry>>,
     expanded: BTreeSet<PathBuf>,
@@ -285,6 +287,7 @@ impl App {
             root: None,
             storage: None,
             watcher: None,
+            changes: None,
             generation: 0,
             tree: BTreeMap::new(),
             expanded: BTreeSet::from([PathBuf::from(".")]),
@@ -487,17 +490,28 @@ impl App {
         );
         self.redraw();
     }
-    /// Starts a watcher off the UI thread; `changed` maps each changed path to an optional event.
+    /// Starts a watcher for the whole storage tree off the UI thread;
+    /// `changed` maps each changed path to an optional event.
     fn spawn_watch(
         &self,
         storage: Arc<LocalStorage>,
         changed: impl Fn(PathBuf) -> Option<UserEvent> + Send + Sync + 'static,
         watched: impl FnOnce(notify::RecommendedWatcher) -> UserEvent + Send + 'static,
     ) {
+        self.spawn_watch_folder(storage, true, changed, watched);
+    }
+    /// Like `spawn_watch`, but watches only the storage root folder if `recursive` is not set.
+    fn spawn_watch_folder(
+        &self,
+        storage: Arc<LocalStorage>,
+        recursive: bool,
+        changed: impl Fn(PathBuf) -> Option<UserEvent> + Send + Sync + 'static,
+        watched: impl FnOnce(notify::RecommendedWatcher) -> UserEvent + Send + 'static,
+    ) {
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let change_proxy = proxy.clone();
-            match storage.watch(Arc::new(move |path| {
+            match storage.watch(recursive, Arc::new(move |path| {
                 if let Some(event) = changed(path) {
                     let _ = change_proxy.send_event(event);
                 }
@@ -551,11 +565,77 @@ impl App {
         let (Some(storage), Some(path)) = (tab.storage.clone(), tab.path.clone()) else {
             return;
         };
-        self.spawn_watch(
+        // A file outside the workspace usually sits directly in its root folder, so the
+        // folders below it need no watching. An empty path means that events were lost.
+        let recursive = path.components().count() > 1;
+        self.spawn_watch_folder(
             storage,
-            move |changed| (changed == path).then_some(UserEvent::TabChanged(id)),
+            recursive,
+            move |changed| {
+                (changed == path || changed.as_os_str().is_empty()).then_some(UserEvent::TabChanged(id))
+            },
             move |watcher| UserEvent::TabWatched(id, watcher),
         );
+    }
+    /// Refreshes the tree, the file index and the open files after a batch of watcher events.
+    fn refresh_changes(&mut self) {
+        let Some(changes) = self.changes.take() else {
+            return;
+        };
+        if changes.generation != self.generation {
+            return;
+        }
+        let rescan = changes.rescan();
+        // List again only the folders that the tree already shows or keeps.
+        let folders: BTreeSet<PathBuf> = if rescan {
+            self.tree.keys().cloned().collect()
+        } else {
+            changes
+                .paths
+                .iter()
+                .map(|path| match path.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                    _ => PathBuf::from("."),
+                })
+                .filter(|folder| self.tree.contains_key(folder))
+                .collect()
+        };
+        for folder in folders {
+            self.list(folder);
+        }
+        let ids: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|(_, t)| {
+                t.path.as_ref().is_some_and(|path| rescan || changes.paths.contains(path))
+                    && t.root == self.root
+                    && !t.loading
+                    && !t.saving
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.check_external(id);
+        }
+        // A changed file that is already in the index and still exists does not change the
+        // index, for example after a save. Only other changes walk the whole workspace again.
+        let paths: Vec<PathBuf> = changes
+            .paths
+            .into_iter()
+            .filter(|path| workspace::may_change_index(path))
+            .collect();
+        if let (false, Some(storage)) = (paths.is_empty(), self.storage.clone()) {
+            let files = self.files.clone();
+            let proxy = self.proxy.clone();
+            let generation = self.generation;
+            std::thread::spawn(move || {
+                let known = |path: &PathBuf| files.binary_search(path).is_ok() && storage.is_file(path);
+                if !paths.iter().all(known) {
+                    let files = workspace::index(&*storage);
+                    let _ = proxy.send_event(UserEvent::Files(generation, Arc::new(files)));
+                }
+            });
+        }
     }
     fn check_external(&self, id: u64) {
         let Some(tab) = self.tabs.get(&id).filter(|t| !t.loading && !t.saving) else {
@@ -1435,6 +1515,10 @@ impl App {
         };
         if !workspace::valid_relative(&path) {
             self.note("Use a name inside the workspace: no drive letters or \"..\".");
+            return;
+        }
+        if let Some(problem) = workspace::name_problem(&path) {
+            self.note(problem);
             return;
         }
         self.overlay = None;
@@ -2461,6 +2545,13 @@ impl App {
                 next = Some(next.map_or(due, |other: Instant| other.min(due)));
             }
         }
+        if let Some(due) = self.changes.as_ref().map(|changes| changes.due()) {
+            if due <= now {
+                self.refresh_changes();
+            } else {
+                next = Some(next.map_or(due, |other: Instant| other.min(due)));
+            }
+        }
         for id in save {
             self.save(id, false);
         }
@@ -2718,8 +2809,10 @@ impl App {
                     };
                     let _ = proxy.send_event(UserEvent::Config(settings, session, error));
                     let watch_proxy = proxy.clone();
-                    if let Ok(watcher) = storage.watch(Arc::new(move |path| {
-                        if path == Path::new("settings.toml") {
+                    // Only settings.toml matters, so the folders below the executable are not
+                    // watched. An empty path means that events were lost: read the file again.
+                    if let Ok(watcher) = storage.watch(false, Arc::new(move |path| {
+                        if path == Path::new("settings.toml") || path.as_os_str().is_empty() {
                             let _ = watch_proxy.send_event(UserEvent::ConfigChanged);
                         }
                     })) {
@@ -3354,26 +3447,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.watcher = Some(watcher)
             }
             UserEvent::Changed(generation, path) if generation == self.generation => {
-                self.list(
-                    path.parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new("."))
-                        .to_path_buf(),
-                );
-                self.index_files();
-                let ids: Vec<_> = self
-                    .tabs
-                    .iter()
-                    .filter(|(_, t)| {
-                        t.path.as_ref() == Some(&path)
-                            && t.root == self.root
-                            && !t.loading
-                            && !t.saving
-                    })
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in ids {
-                    self.check_external(id);
+                // One save or one git checkout gives many events: collect them and refresh
+                // once, when `autosave` finds the batch due.
+                let now = Instant::now();
+                if self.changes.as_ref().is_none_or(|c| c.generation != generation) {
+                    self.changes = Some(workspace::ChangeBatch::new(generation, now));
+                }
+                if let Some(changes) = &mut self.changes {
+                    changes.add(path, now);
                 }
             }
             UserEvent::External(id, epoch, revision, text) => {

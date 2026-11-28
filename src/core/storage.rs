@@ -1,9 +1,9 @@
-use super::workspace::valid_relative;
+use super::workspace::{name_problem, valid_relative};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ropey::{Rope, RopeBuilder};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -96,9 +96,13 @@ impl LocalStorage {
         let name = format!(".{}-{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
         target.file_name().ok_or_else(|| io::Error::other("Missing file name"))?;
         let temporary = target.with_file_name(name);
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let result = (|| {
-            text.write_to(&mut file)?;
+            // The rope gives small chunks; buffering avoids one system call per chunk.
+            let mut writer = BufWriter::with_capacity(text.len_bytes().clamp(8 << 10, 1 << 20), &file);
+            text.write_to(&mut writer)?;
+            writer.flush()?;
+            drop(writer);
             file.sync_all()?;
             // The handle must be closed before the rename on Windows.
             drop(file);
@@ -109,7 +113,7 @@ impl LocalStorage {
             let mut attempt = 0;
             loop {
                 match fs::rename(&temporary, &target) {
-                    Err(error) if attempt < 4 && error.kind() == io::ErrorKind::PermissionDenied => {
+                    Err(error) if attempt < 4 && busy(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
                         attempt += 1;
                     }
@@ -151,28 +155,49 @@ impl LocalStorage {
             })
             .collect()
     }
-    pub fn watch(&self, changed: Arc<dyn Fn(PathBuf) + Send + Sync>) -> io::Result<RecommendedWatcher> {
+    /// Whether `path` exists and is a file (not a folder).
+    pub fn is_file(&self, path: &Path) -> bool {
+        self.resolve(path).is_ok_and(|target| target.is_file())
+    }
+    /// Watches the root folder, and all folders below it if `recursive` is set.
+    /// `changed` gets each changed path relative to the root. An empty path means that
+    /// events were lost (an error or a buffer overflow), so everything must be checked again.
+    /// Temporary files from `write` are not reported.
+    pub fn watch(
+        &self,
+        recursive: bool,
+        changed: Arc<dyn Fn(PathBuf) + Send + Sync>,
+    ) -> io::Result<RecommendedWatcher> {
         let root = self.root.canonicalize()?;
         let base = root.clone();
         let mut watcher =
             notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
-                if let Ok(event) = event {
-                    if event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove() {
-                        for path in event.paths {
-                            if let Ok(relative) = path.strip_prefix(&base) {
-                                changed(relative.to_path_buf());
-                            }
+                let event = match event {
+                    Ok(event) if !event.need_rescan() => event,
+                    _ => return changed(PathBuf::new()),
+                };
+                if event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove() {
+                    for path in event.paths {
+                        let Ok(relative) = path.strip_prefix(&base) else {
+                            continue;
+                        };
+                        if !relative.as_os_str().is_empty() && !temporary_file(relative) {
+                            changed(relative.to_path_buf());
                         }
                     }
                 }
             })
             .map_err(io::Error::other)?;
-        watcher
-            .watch(&root, RecursiveMode::Recursive)
-            .map_err(io::Error::other)?;
+        let mode = if recursive {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+        watcher.watch(&root, mode).map_err(io::Error::other)?;
         Ok(watcher)
     }
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        check_name(to)?;
         let target = self.resolve(to)?;
         let source = self.resolve(from)?;
         // A case-only rename finds the same file on Windows.
@@ -189,6 +214,7 @@ impl LocalStorage {
         crate::platform::recycle(&self.resolve(path)?)
     }
     pub fn create(&self, path: &Path, folder: bool) -> io::Result<()> {
+        check_name(path)?;
         let target = self.resolve(path)?;
         if folder {
             fs::create_dir(target)
@@ -233,6 +259,35 @@ impl LocalStorage {
         }
         Err(io::Error::other("File loader stopped"))
     }
+}
+
+/// Refuses names that Windows cannot use, before a new file or folder gets that name.
+fn check_name(path: &Path) -> io::Result<()> {
+    match name_problem(path) {
+        Some(problem) => Err(io::Error::new(io::ErrorKind::InvalidInput, problem)),
+        None => Ok(()),
+    }
+}
+
+/// Whether `path` has the name pattern of a temporary file from `write`: `.<number>-<number>.tmp`.
+fn temporary_file(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let Some((process, counter)) = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .and_then(|name| name.split_once('-'))
+    else {
+        return false;
+    };
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    number(process) && number(counter)
+}
+
+/// Whether a failed rename can work after a short wait. On Windows, a scanner or indexer
+/// that holds the file open gives "access denied" or a sharing or lock violation (32, 33).
+fn busy(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
 }
 
 fn stream_utf8(mut file: impl Read, sink: &dyn Fn(ReadEvent)) -> io::Result<()> {
@@ -331,6 +386,36 @@ mod tests {
         fs::remove_file(root.join("gone.md")).unwrap();
         assert!(!root.join("gone.md").exists());
         fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn own_temporary_files_are_recognized() {
+        assert!(temporary_file(Path::new(".1234-0.tmp")));
+        assert!(temporary_file(Path::new("sub/.99-17.tmp")));
+        for name in ["a.md", ".tmp", ".-.tmp", ".12-.tmp", ".a-1.tmp", "1-2.tmp", ".1-2.tmp.md"] {
+            assert!(!temporary_file(Path::new(name)), "{name}");
+        }
+    }
+    #[test]
+    fn invalid_windows_names_are_refused_on_create_and_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStorage::new(dir.path().to_path_buf());
+        assert!(store.create(Path::new("a:b.md"), false).is_err());
+        assert!(store.create(Path::new("con"), true).is_err());
+        store.create(Path::new("ok.md"), false).unwrap();
+        assert!(store.rename(Path::new("ok.md"), Path::new("nul.md")).is_err());
+        assert!(store.rename(Path::new("ok.md"), Path::new("ok.md.")).is_err());
+        assert!(store.is_file(Path::new("ok.md")));
+        assert!(!store.is_file(Path::new("missing.md")));
+    }
+    #[test]
+    fn large_rope_is_written_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (0..200_000).map(|i| format!("line {i}\n")).collect();
+        LocalStorage::new(dir.path().to_path_buf())
+            .write(Path::new("big.md"), &Rope::from_str(&text))
+            .unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("big.md")).unwrap(), text);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     #[test]
     fn long_file_name_saves() {
