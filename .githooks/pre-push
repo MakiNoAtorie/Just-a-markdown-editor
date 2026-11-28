@@ -1,0 +1,38 @@
+#!/bin/sh
+# Local CI: runs the full check before every push and stops the push if it fails.
+# Enable once per clone:  git config core.hooksPath .githooks
+# Skip once (not recommended):  git push --no-verify
+set -e
+cd "$(git rev-parse --show-toplevel)"
+
+# The check must test the commits being pushed, not unsaved edits.
+if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo "local CI: commit or stash your changes first, so the check tests what you push." >&2
+    exit 1
+fi
+
+case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+        # Windows: the same full check as ./build.ps1 -Test -Benchmark.
+        echo "local CI: build.ps1 -Test -Benchmark"
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Test -Benchmark
+        ;;
+    *)
+        # Other systems cannot build the Windows exe, so run the parts that work here.
+        if ! command -v cargo > /dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
+            PATH="$HOME/.cargo/bin:$PATH"
+        fi
+        echo "local CI: cargo test"
+        cargo test --locked
+        if rustup target list --installed 2> /dev/null | grep -q '^x86_64-pc-windows-msvc$'; then
+            echo "local CI: type-check for Windows"
+            cargo check --locked --all-targets --target x86_64-pc-windows-msvc
+        else
+            echo "local CI: skipped the Windows type-check." >&2
+            echo "          Add it with: rustup target add x86_64-pc-windows-msvc" >&2
+        fi
+        echo "local CI: performance gate"
+        cargo run --release --locked --bin performance-check
+        ;;
+esac
+echo "local CI: passed"

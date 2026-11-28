@@ -10,7 +10,8 @@ Native Rust Markdown editor for Windows (winit + softbuffer + cosmic-text, CPU d
 - `markdown-editor-spec.md`: product spec. `README.md`: user-facing behavior.
 
 ## Checks
-- Full check (same as CI): `./build.ps1 -Test -Benchmark`. Run before each push.
+- Full check: `./build.ps1 -Test -Benchmark`. Run before each push.
+- Local CI: the `.githooks/pre-push` hook runs the full check on every push and stops a failing push. Enable once per clone with `git config core.hooksPath .githooks`. On macOS/Linux it runs `cargo test`, the Windows type-check and the performance gate.
 - Tests only: `cargo test --locked`.
 - Output goes to `dist/`, which is git-ignored.
 
