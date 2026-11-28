@@ -27,6 +27,9 @@ pub struct Edit {
     before_state: u64,
     after_state: u64,
     typed: bool,
+    /// The edit changed text inside lines and kept every line break (Replace all), so no
+    /// line moves when it is applied, undone or redone.
+    keeps_lines: bool,
 }
 
 impl Edit {
@@ -50,6 +53,10 @@ pub struct LineEdit {
 }
 
 impl LineEdit {
+    /// An edit that keeps every line at its number.
+    pub fn keep(line: usize) -> Self {
+        Self { start: line, end: line, delta: 0 }
+    }
     /// The edit that replaced the characters `range` of `before` with `inserted` characters,
     /// which gave `after`.
     pub fn replace(before: &Rope, range: Range<usize>, inserted: usize, after: &Rope) -> Self {
@@ -297,6 +304,7 @@ impl Document {
             before_state: self.state,
             after_state: self.revision + 1,
             typed: false,
+            keeps_lines: false,
         });
         self.redo.clear();
         // Keep the newest step even if it alone is over the limit, so a huge paste can be undone.
@@ -329,6 +337,29 @@ impl Document {
             edit.after = (self.cursor, self.anchor);
         }
     }
+    /// Like `replace_with_carets`, for an edit that only changes text inside lines, such as
+    /// Replace all with a one-line search. Every line keeps its number, so outline folds on
+    /// the lines between the first and the last match stay. If the line count changed after
+    /// all, the edit is treated like any other.
+    pub fn replace_within_lines(
+        &mut self,
+        range: Range<usize>,
+        inserted: Rope,
+        carets: impl FnOnce(&Rope) -> (usize, usize),
+    ) {
+        let (revision, lines) = (self.revision, self.text.len_lines());
+        let first = self.text.char_to_line(range.start.min(self.text.len_chars()));
+        self.replace_with_carets(range, inserted, carets);
+        if self.revision == revision || self.text.len_lines() != lines {
+            return;
+        }
+        if let Some(edit) = self.line_edits.last_mut() {
+            *edit = LineEdit::keep(first);
+        }
+        if let Some(edit) = self.undo.back_mut() {
+            edit.keeps_lines = true;
+        }
+    }
     /// Remembers which text state the current revision shows, and drops the oldest entries.
     fn record_state(&mut self) {
         self.states.insert(self.revision, self.state);
@@ -339,14 +370,18 @@ impl Document {
     pub fn insert(&mut self, text: &str) {
         self.replace(self.selection(), text);
     }
-    fn apply(&mut self, start: usize, count: usize, replacement: &Rope, caret: (usize, usize)) {
+    fn apply(&mut self, start: usize, count: usize, replacement: &Rope, caret: (usize, usize), keeps_lines: bool) {
         let changed_line = self.text.char_to_line(start);
         let old = self.text.clone();
         let tail = self.text.split_off(start + count);
         self.text.remove(start..);
         self.text.append(replacement.clone());
         self.text.append(tail);
-        let edit = LineEdit::replace(&old, start..start + count, replacement.len_chars(), &self.text);
+        let edit = if keeps_lines {
+            LineEdit::keep(changed_line)
+        } else {
+            LineEdit::replace(&old, start..start + count, replacement.len_chars(), &self.text)
+        };
         self.line_edits.push(edit);
         (self.cursor, self.anchor) = caret;
         self.changed = changed_line..self.text.char_to_line(start + replacement.len_chars()) + 1;
@@ -364,6 +399,7 @@ impl Document {
                 edit.inserted.len_chars(),
                 &edit.removed,
                 edit.before,
+                edit.keeps_lines,
             );
             self.state = edit.before_state;
             self.record_state();
@@ -377,6 +413,7 @@ impl Document {
                 edit.removed.len_chars(),
                 &edit.inserted,
                 edit.after,
+                edit.keeps_lines,
             );
             self.state = edit.after_state;
             self.record_state();
@@ -1277,6 +1314,26 @@ mod tests {
         doc.replace_with_carets(5..99, Rope::new(), |_| (0, 0));
         assert_eq!((doc.cursor, doc.anchor), (5, 2));
         assert_ne!(Document::default().id, Document::default().id);
+    }
+    #[test]
+    fn replace_within_lines_keeps_every_line_number() {
+        let text = "# foo\n## bar foo\r\ntext foo\n# end";
+        let mut doc = Document::new(Rope::from_str(text));
+        doc.take_line_edits();
+        // Replace all of "foo" covers the first to the last match: lines 0 to 2.
+        doc.replace_within_lines(2..26, Rope::from_str("x\n## bar x\r\ntext x"), |_| (0, 0));
+        assert_eq!(doc.text.to_string(), "# x\n## bar x\r\ntext x\n# end");
+        assert_eq!(doc.take_line_edits(), vec![LineEdit::keep(0)]);
+        doc.undo();
+        assert_eq!(doc.text.to_string(), text);
+        assert_eq!(doc.take_line_edits(), vec![LineEdit::keep(0)]);
+        doc.redo();
+        assert_eq!(doc.take_line_edits(), vec![LineEdit::keep(0)]);
+        // A change of the line count is reported like any other edit.
+        doc.replace_within_lines(0..3, Rope::from_str("a\nb"), |_| (0, 0));
+        assert_eq!(doc.take_line_edits()[0].delta, 1);
+        doc.undo();
+        assert_eq!(doc.take_line_edits()[0].delta, -1);
     }
     #[test]
     fn line_prefix_keeps_caret_and_selection() {

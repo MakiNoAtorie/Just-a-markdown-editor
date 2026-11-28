@@ -4749,7 +4749,8 @@ impl ApplicationHandler<UserEvent> for App {
                         let range = done.range.clone();
                         // The caret can move (without an edit) while the replace runs.
                         let now = [doc.cursor, doc.anchor];
-                        doc.replace_with_carets(done.range, done.text, |after| {
+                        // Search text has no line breaks, so every line keeps its number.
+                        doc.replace_within_lines(done.range, done.text, |after| {
                             if now == carets {
                                 (done.carets[0], done.carets[1])
                             } else {
