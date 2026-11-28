@@ -1125,9 +1125,9 @@ impl App {
         }
         for _ in 0..rows.abs() {
             let next = if rows > 0 {
-                headings.range(self.outline_top + 1..).next().map(|(l, _)| *l)
+                headings.first_from(self.outline_top + 1).map(|(line, ..)| line)
             } else {
-                headings.range(..self.outline_top).next_back().map(|(l, _)| *l)
+                headings.last_before(self.outline_top).map(|(line, ..)| line)
             };
             if let Some(line) = next {
                 self.outline_top = line;
@@ -1155,26 +1155,24 @@ impl App {
             self.outline_top = 0;
         }
         let headings = &tab.blocks.headings;
-        self.folded.retain(|(tab_id, line)| *tab_id != id || headings.contains_key(line));
-        if let Some((&last, _)) = headings.iter().next_back() {
+        self.folded.retain(|(tab_id, line)| *tab_id != id || headings.contains(*line));
+        if let Some(last) = headings.last() {
             self.outline_top = self.outline_top.min(last);
         }
         let current = tab.document.text.char_to_line(tab.document.cursor);
-        let active_heading = tab.blocks.headings.range(..=current).next_back().map(|(line, _)| *line);
+        let active_heading = headings.last_before(current + 1).map(|(line, ..)| line);
         let row_height = self.s(28.);
         let mut rows = Vec::new();
         let mut from = self.outline_top;
         while (rows.len() as i32) < (rect.height as i32 - self.s(50.)) / row_height {
-            let Some((&line, (level, name))) = tab.blocks.headings.range(from..).next() else {
+            let Some((line, level, name)) = headings.first_from(from) else {
                 break;
             };
-            rows.push((line, *level, name.clone()));
+            rows.push((line, level, name.to_owned()));
             if self.folded.contains(&(id, line)) {
-                let next = tab.blocks.levels[..*level as usize]
-                    .iter()
-                    .filter_map(|level| level.range(line + 1..).next().map(|(&line, _)| line))
-                    .min();
-                if let Some(next) = next {
+                // A folded heading hides the headings below it, up to the next heading of
+                // the same or a higher level.
+                if let Some(next) = headings.next_up_to(line, level) {
                     from = next;
                 } else {
                     break;
