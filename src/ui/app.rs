@@ -164,7 +164,10 @@ pub struct App {
     tree_selected: Option<PathBuf>,
     tree_top: usize,
     outline_top: usize,
-    folded: BTreeSet<usize>,
+    /// Folded outline headings as (tab id, heading line).
+    folded: BTreeSet<(u64, usize)>,
+    /// The tab that `outline_top` belongs to.
+    outline_tab: Option<u64>,
     files: Arc<Vec<PathBuf>>,
     show_tree: bool,
     show_outline: bool,
@@ -289,6 +292,7 @@ impl App {
             tree_top: 0,
             outline_top: 0,
             folded: BTreeSet::new(),
+            outline_tab: None,
             files: Arc::new(Vec::new()),
             show_tree: true,
             show_outline: true,
@@ -2923,8 +2927,10 @@ impl App {
             }
             Some(Hit::Heading(line, fold)) => {
                 if fold {
-                    if !self.folded.remove(&line) {
-                        self.folded.insert(line);
+                    if let Some(id) = self.active_id() {
+                        if !self.folded.remove(&(id, line)) {
+                            self.folded.insert((id, line));
+                        }
                     }
                 } else {
                     self.jump_to_line(line);
