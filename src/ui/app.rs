@@ -467,7 +467,9 @@ impl App {
         }
     }
     fn set_workspace(&mut self, root: PathBuf) {
-        self.recent.retain(|r| r != &root);
+        // Older sessions can hold the same folder with a \\?\ prefix.
+        let plain = platform::plain_path(&root);
+        self.recent.retain(|r| platform::plain_path(r) != plain);
         self.recent.insert(0, root.clone());
         self.recent.truncate(10);
         self.dirty_session();
@@ -479,6 +481,7 @@ impl App {
         self.tree.clear();
         self.files = Arc::new(Vec::new());
         self.tree_top = 0;
+        self.tree_selected = None;
         self.expanded = BTreeSet::from([PathBuf::from(".")]);
         self.list(PathBuf::from("."));
         self.index_files();
@@ -672,7 +675,9 @@ impl App {
         tab.view.clear_cache();
         self.scan(id, true);
     }
-    fn open_relative(&mut self, path: PathBuf, position: usize) -> Option<u64> {
+    /// Opens a workspace file in a tab, or shows its tab when it is already open.
+    /// `position` moves the cursor; with None an open tab keeps its cursor and scroll.
+    fn open_relative(&mut self, path: PathBuf, position: Option<usize>) -> Option<u64> {
         if !workspace::valid_relative(&path) {
             self.status = "Invalid workspace-relative path".into();
             return None;
@@ -700,7 +705,7 @@ impl App {
                     }
                 }
             }
-            if let Some(tab) = self.tabs.get_mut(&id) {
+            if let (Some(tab), Some(position)) = (self.tabs.get_mut(&id), position) {
                 tab.document.select(position, false);
                 tab.view.ensure_cursor();
             }
@@ -720,7 +725,7 @@ impl App {
         tab.root = self.root.clone();
         tab.storage = Some(storage.clone());
         tab.loading = true;
-        tab.restore_cursor = Some(position);
+        tab.restore_cursor = position;
         tab.guard_save = true;
         self.tabs.insert(id, tab);
         let proxy = self.proxy.clone();
@@ -734,20 +739,29 @@ impl App {
         self.redraw();
         Some(id)
     }
+    /// Opens a file from Open file, drag and drop or the command line. A file outside
+    /// the workspace makes its folder the new workspace (see `UserEvent::OpenResolved`).
     fn open_absolute(&mut self, path: PathBuf) {
-        if let Some(root) = &self.root {
-            if let Ok(relative) = path.strip_prefix(root) {
-                self.open_relative(relative.to_path_buf(), 0);
-                return;
-            }
-        }
-        if self.tabs.values().any(|t| t.document.dirty()) {
-            self.status = "Save your edits before changing workspace.".into();
+        if !workspace::markdown_file(&path) {
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            self.status = format!("Only Markdown files can be opened: {name}");
+            self.redraw();
             return;
         }
+        let inside = self
+            .root
+            .as_deref()
+            .and_then(|root| platform::relative_to(root, &path));
+        if let Some(relative) = inside {
+            self.open_relative(relative, None);
+            return;
+        }
+        // The worker also finds files inside the workspace that are written differently.
+        let current = self.root.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let _ = proxy.send_event(UserEvent::OpenResolved(platform::workspace_file(&path)));
+            let resolved = platform::workspace_file(&path, current.as_deref());
+            let _ = proxy.send_event(UserEvent::OpenResolved(resolved));
         });
     }
     /// Tells the scanner to drop its state for tab `id`.
@@ -1235,15 +1249,15 @@ impl App {
                 self.overlay = None;
                 self.command(command);
             }
-            Action::File(path, position) => {
+            Action::File(path, _) => {
                 self.overlay = None;
-                self.open_relative(path, position);
+                self.open_relative(path, None);
             }
             Action::Heading(line) => self.jump_to_line(line),
             Action::Match(found) => {
                 let kind = self.overlay.as_ref().map(|o| o.kind.clone());
                 if kind == Some(Kind::FolderSearch) {
-                    self.open_relative(found.path, found.start);
+                    self.open_relative(found.path, Some(found.start));
                     self.overlay = None;
                 } else if let Some(id) = self.active_id() {
                     if let Some(tab) = self.tabs.get_mut(&id) {
@@ -1880,7 +1894,7 @@ impl App {
             Command::Reopen => {
                 if let Some(saved) = self.closed.pop() {
                     if saved.root.is_some() && saved.root == self.root {
-                        self.open_relative(saved.path, saved.cursor);
+                        self.open_relative(saved.path, Some(saved.cursor));
                     } else if let Split::Pane(restored) = self.restore_split(SessionSplit::Pane {
                         tabs: vec![saved],
                         active: 0,
@@ -2863,11 +2877,9 @@ impl App {
             return true;
         }
         // A relative link to another note opens in the editor.
-        let relative = Path::new(&url);
-        if !url.contains(':') && workspace::markdown_file(relative) {
-            let base = tab.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
-            let target: PathBuf = base.join(relative).components().filter(|c| matches!(c, std::path::Component::Normal(_))).collect();
-            if tab.root == self.root && self.open_relative(target, 0).is_some() {
+        let folder = tab.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
+        if let Some(target) = platform::note_link(&folder, &url) {
+            if tab.root == self.root && self.open_relative(target, None).is_some() {
                 return true;
             }
         }
@@ -3015,7 +3027,7 @@ impl App {
                         }
                     }
                 } else {
-                    self.open_relative(path, 0);
+                    self.open_relative(path, None);
                 }
             }
             Some(Hit::Heading(line, fold)) => {
@@ -3268,15 +3280,22 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::OpenResolved(Some((root, relative))) => {
-                if self.tabs.values().any(|t| t.document.dirty()) {
+                if self.root.as_ref() == Some(&root) {
+                    // The file is in the open workspace, or several dropped files share a folder.
+                    self.open_relative(relative, None);
+                } else if self.tabs.values().any(|t| t.document.dirty()) {
                     self.status = "Save your edits before changing workspace.".into();
                 } else {
                     self.clear_tabs();
                     self.set_workspace(root);
-                    self.open_relative(relative, 0);
+                    self.open_relative(relative, None);
                 }
+                self.redraw();
             }
-            UserEvent::OpenResolved(None) => self.status = "Cannot open this file".into(),
+            UserEvent::OpenResolved(None) => {
+                self.status = "Cannot open this file".into();
+                self.redraw();
+            }
             UserEvent::Chosen(Some(root), Choose::Folder) => self.switch_workspace(root),
             UserEvent::Chosen(Some(path), Choose::File) => self.open_absolute(path),
             UserEvent::Chosen(Some(path), Choose::Save(id)) => {
@@ -3296,13 +3315,10 @@ impl ApplicationHandler<UserEvent> for App {
                     .root
                     .as_ref()
                     .and_then(|root| {
-                        // The dialog path is canonical (\\?\C:\...); the root may not be.
-                        let canonical = root.canonicalize().ok();
-                        let relative = path
-                            .strip_prefix(root)
-                            .ok()
-                            .or_else(|| path.strip_prefix(canonical.as_ref()?).ok())?;
-                        Some((root.clone(), relative.to_path_buf()))
+                        // The dialog folder is canonical; the root may be written differently.
+                        let relative = platform::relative_to(root, &path)
+                            .or_else(|| platform::relative_to(&root.canonicalize().ok()?, &path))?;
+                        Some((root.clone(), relative))
                     })
                     .unwrap_or_else(|| {
                         (
@@ -3552,7 +3568,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Ok(()) => {
                         match operation {
                             FileOp::Create(path) => {
-                                self.open_relative(path, 0);
+                                self.open_relative(path, None);
                             }
                             FileOp::CreateFolder(path) => {
                                 self.tree_selected = Some(path);
@@ -3802,7 +3818,7 @@ mod tests {
             self.app.first_frame = true; // Use isolated fixtures, never the user's settings or session.
             self.app
                 .set_workspace(self.folder.path().canonicalize().unwrap());
-            self.first = self.app.open_relative("first.md".into(), 0).unwrap();
+            self.first = self.app.open_relative("first.md".into(), Some(0)).unwrap();
         }
         fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
             if matches!(&event, UserEvent::SessionSaved(_, Ok(()))) {
@@ -3863,7 +3879,7 @@ mod tests {
                     assert!(typed.ends_with("日本語 "), "space key did not type");
                     self.app.command(Command::Undo);
                     self.app.split_pane_at(false, false, None);
-                    self.second = self.app.open_relative("second.md".into(), 0).unwrap();
+                    self.second = self.app.open_relative("second.md".into(), Some(0)).unwrap();
                     self.phase = 1;
                 }
                 1 if !self.app.tabs[&self.second].loading => {
@@ -3879,7 +3895,7 @@ mod tests {
                     let empty = self.app.active_id().unwrap();
                     self.app.close_tab(empty, true);
                     assert!(matches!(self.app.split, Split::Pane(_)));
-                    self.app.open_relative("first.md".into(), 0);
+                    self.app.open_relative("first.md".into(), Some(0));
                     self.app.show(Kind::Replace);
                     self.app.modifiers = ModifiersState::CONTROL;
                     let before = self.app.tabs[&self.first].document.text.clone();
