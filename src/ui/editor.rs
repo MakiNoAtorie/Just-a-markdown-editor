@@ -309,6 +309,8 @@ pub struct EditorView {
     reveal: bool,
     /// The layout settings of the last fill.
     layout_key: Option<LayoutKey>,
+    /// How far typewriter mode moved the tiles down from where `fill` put them. `fill` resets it.
+    shift: f32,
 }
 fn attrs<'a>(style: Style, size: f32, settings: &'a Settings) -> Attrs<'a> {
     let palette = render::theme::Palette::new(settings.light(), settings.accent_color());
@@ -526,6 +528,7 @@ impl EditorView {
             for tile in &mut self.tiles {
                 tile.y += shift;
             }
+            self.shift = shift;
         }
     }
     /// Lays out tiles from `top` until the pane is full.
@@ -568,6 +571,7 @@ impl EditorView {
             self.layout_key = Some(key);
         }
         self.cache.extend(self.tiles.drain(..));
+        self.shift = 0.;
         let cursor_line = doc.text.char_to_line(doc.cursor);
         let top = self.top.min(doc.text.len_chars());
         let bottom = match stop {
@@ -973,7 +977,9 @@ impl EditorView {
             self.desired_x = None;
         }
         self.layout(doc, blocks, settings, fonts, rect);
-        let shown = |(_, y): (f32, f32)| (0. ..rect.height as f32).contains(&y);
+        // Typewriter mode moves the tiles. Paging works on the rows as `fill` lays them out, so
+        // the caret y is taken in that space, and the next layout centers the caret again.
+        let shown = |(_, y): (f32, f32)| (0. ..rect.height as f32).contains(&(y - self.shift));
         if !self.caret(doc.cursor).is_some_and(shown) {
             // The caret is off screen: show it first, then page from it.
             self.ensure_cursor();
@@ -982,6 +988,7 @@ impl EditorView {
         let Some((x, y)) = self.caret(doc.cursor) else {
             return;
         };
+        let y = y - self.shift;
         let x = *self.desired_x.get_or_insert(x as i32);
         let row = settings.font_size * 1.65;
         let page = (rect.height as f32 - row).max(row);
@@ -1890,6 +1897,81 @@ mod tests {
             }
             assert_eq!(doc.cursor, doc.text.len_chars());
         });
+    }
+    #[test]
+    fn typewriter_page_keeps_the_caret_row_of_the_unshifted_layout() {
+        let wrapped: String =
+            (0..80).map(|i| format!("{i} {}\n", "word ".repeat(10 + i % 7 * 9))).collect();
+        let cases = [
+            ("plain", numbered_lines(200), 800, 10.4),
+            ("plain tall", numbered_lines(200), 800, 11.7),
+            ("plain short", numbered_lines(200), 800, 9.6),
+            ("wrapped", wrapped.clone(), 300, 10.4),
+            ("wrapped tall", wrapped, 300, 13.6),
+        ];
+        for (name, text, width, rows) in cases {
+            let (mut doc, blocks, mut settings, mut view, mut rect) = view_of(&text, 0);
+            settings.typewriter = true;
+            let row = settings.font_size * 1.65;
+            // A height that is not a whole number of rows, so the middle is inside a row.
+            rect.width = width;
+            rect.height = (row * rows) as u32;
+            doc.select(doc.text.line_to_char(30) + 3, false);
+            FONTS.with(|fonts| {
+                let fonts = &mut fonts.borrow_mut();
+                view.ensure_cursor();
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                let middle = rect.height as f32 / 2.;
+                for step in 0..12 {
+                    let down = step < 6;
+                    let (_, before) = view.caret(doc.cursor).expect("the caret is in view");
+                    let (shift, top, cursor) = (view.shift, view.top, doc.cursor);
+                    view.page(&mut doc, &blocks, &settings, fonts, down, false);
+                    assert_ne!(view.top, top, "{name} step {step}: the view did not move");
+                    // Before the next layout, the caret is on the row it had in the fill.
+                    let (_, after) = view.caret(doc.cursor).expect("the caret is in the tiles");
+                    assert!(
+                        (after - (before - shift)).abs() < 0.5,
+                        "{name} step {step}: caret y {after}, expected {}",
+                        before - shift
+                    );
+                    assert_ne!(doc.cursor, cursor);
+                    view.layout(&doc, &blocks, &settings, fonts, rect);
+                    let (_, y) = view.caret(doc.cursor).expect("the caret is in view");
+                    assert!((y - middle).abs() < 0.5, "{name} step {step}: caret y {y}");
+                }
+            });
+        }
+    }
+    #[test]
+    fn typewriter_page_moves_the_caret_by_the_rows_the_view_moved() {
+        // The pane heights put the middle at other places inside a row.
+        for rows in [8.5, 9.6, 10.4, 11.7, 12.3, 13.1, 14.9] {
+            let (mut doc, blocks, mut settings, mut view, mut rect) =
+                view_of(&numbered_lines(200), 0);
+            settings.typewriter = true;
+            rect.height = (settings.font_size * 1.65 * rows) as u32;
+            doc.select(doc.text.line_to_char(30), false);
+            FONTS.with(|fonts| {
+                let fonts = &mut fonts.borrow_mut();
+                view.ensure_cursor();
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                for down in [true, true, true, false, false, false] {
+                    let line = |view: &EditorView, doc: &Document| {
+                        (doc.text.char_to_line(view.top), doc.text.char_to_line(doc.cursor))
+                    };
+                    let (top, caret) = line(&view, &doc);
+                    view.page(&mut doc, &blocks, &settings, fonts, down, false);
+                    let (new_top, new_caret) = line(&view, &doc);
+                    assert_eq!(
+                        new_caret as i64 - caret as i64,
+                        new_top as i64 - top as i64,
+                        "{rows} rows, down {down}"
+                    );
+                    view.layout(&doc, &blocks, &settings, fonts, rect);
+                }
+            });
+        }
     }
     #[test]
     fn the_view_top_follows_the_text_after_an_undo() {
