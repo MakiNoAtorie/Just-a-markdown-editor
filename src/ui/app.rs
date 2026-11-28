@@ -54,7 +54,8 @@ pub enum UserEvent {
     Indexed(u64, u64, u64, BlockIndex),
     Fonts(fontdb::Database),
     /// The workspace watcher and its `watch_version`.
-    Watched(u64, notify::RecommendedWatcher),
+    /// A failed start carries its error, so a superseded start shows nothing.
+    Watched(u64, Result<notify::RecommendedWatcher, String>),
     Changed(u64, PathBuf),
     External(u64, u64, u64, Rope),
     Listed(u64, PathBuf, Vec<Entry>),
@@ -1094,10 +1095,8 @@ impl App {
                 None => storage.watch(true, changed),
                 Some(folders) => storage.watch_folders(folders, changed),
             };
-            let _ = proxy.send_event(match watcher {
-                Ok(watcher) => UserEvent::Watched(version, watcher),
-                Err(error) => UserEvent::Error(format!("File watching unavailable: {error}")),
-            });
+            let watcher = watcher.map_err(|error| format!("File watching unavailable: {error}"));
+            let _ = proxy.send_event(UserEvent::Watched(version, watcher));
         });
     }
     /// A recursive watch of a very large folder (a partial index) gets the events of the whole
@@ -4470,11 +4469,14 @@ impl ApplicationHandler<UserEvent> for App {
                     tab.view.fonts_changed();
                 }
             }
-            UserEvent::Watched(version, watcher) if version == self.watch_version => {
-                // Stopping a watcher can wait for its thread.
-                let old = self.watcher.replace(watcher);
-                std::thread::spawn(move || drop(old));
-            }
+            UserEvent::Watched(version, result) if version == self.watch_version => match result {
+                Ok(watcher) => {
+                    // Stopping a watcher can wait for its thread.
+                    let old = self.watcher.replace(watcher);
+                    std::thread::spawn(move || drop(old));
+                }
+                Err(error) => self.status = error,
+            },
             UserEvent::Changed(generation, path) if generation == self.generation => {
                 // One save or one git checkout gives many events: collect them and refresh
                 // once, when `autosave` finds the batch due.
