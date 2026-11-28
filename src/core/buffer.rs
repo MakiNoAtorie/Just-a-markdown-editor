@@ -171,6 +171,10 @@ impl Document {
         self.saved.append(chunk.clone());
         self.text.append(chunk);
     }
+    /// The line moves of the edits since the last `take_line_edits`, oldest first.
+    pub fn line_edits(&self) -> &[LineEdit] {
+        &self.line_edits
+    }
     /// The line moves of all edits since the last call, oldest first.
     pub fn take_line_edits(&mut self) -> Vec<LineEdit> {
         std::mem::take(&mut self.line_edits)

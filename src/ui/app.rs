@@ -67,6 +67,8 @@ pub enum UserEvent {
     Error(String),
     /// True for the final write before quit.
     SessionSaved(bool, Result<(), String>),
+    /// The status note of a finished HTML export.
+    Exported(String),
     /// Tab id, document id and revision of the searched text, the cursor and anchor at the
     /// start, and what changed (`None`: no matches).
     Replaced(u64, u64, u64, [usize; 2], Option<workspace::Replacement>),
@@ -90,10 +92,13 @@ pub struct Resolved {
 /// This reads the disk.
 fn resolve_paths(markdown: &[PathBuf], other: &[PathBuf], current: Option<&Path>) -> Resolved {
     let name = |path: &Path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-    let (folders, others): (Vec<&PathBuf>, Vec<&PathBuf>) = other.iter().partition(|path| path.is_dir());
+    // A folder can also have a Markdown extension in its name.
+    let (mut folders, markdown): (Vec<&PathBuf>, Vec<&PathBuf>) = markdown.iter().partition(|path| path.is_dir());
+    let (other_folders, others): (Vec<&PathBuf>, Vec<&PathBuf>) = other.iter().partition(|path| path.is_dir());
+    folders.extend(other_folders);
     let mut notes = Vec::new();
     if let Some(&first) = folders.first() {
-        let skipped = markdown.len() + other.len() - 1;
+        let skipped = markdown.len() + others.len() + folders.len() - 1;
         if skipped > 0 {
             notes.push(format!("Only the folder {} is opened, not the {skipped} other items", name(first)));
         }
@@ -110,7 +115,7 @@ fn resolve_paths(markdown: &[PathBuf], other: &[PathBuf], current: Option<&Path>
             n => format!("Only Markdown files can be opened: {} and {} more", name(path), n - 1),
         });
     }
-    let files = markdown.iter().map(|path| platform::workspace_file(path, current)).collect();
+    let files = markdown.into_iter().map(|path| platform::workspace_file(path, current)).collect();
     Resolved { files, folder: None, notes }
 }
 #[derive(Clone, Copy)]
@@ -322,8 +327,12 @@ pub struct App {
     running: Vec<FileOp>,
     /// Tabs whose save waits for a running rename or delete.
     waiting_saves: BTreeSet<u64>,
-    /// Quit waits for running renames, deletes and saves. Holds the revision of each tab when
-    /// Quit was chosen, so that edits made while it waits are not lost (see `continue_quit`).
+    /// File operation and export threads that did not send their result yet, also those of
+    /// an older workspace, whose results `running` no longer holds. Quit waits for them.
+    write_threads: usize,
+    /// Quit waits for running file operations, exports and saves. Holds the revision of each
+    /// tab when Quit was chosen, so that edits made while it waits are not lost (see
+    /// `continue_quit`), and so that autosave does not write the edits that it saw.
     quit_waiting: Option<BTreeMap<u64, u64>>,
 }
 /// Word around `pos` for double-click selection; scans at most 256 chars each way.
@@ -479,6 +488,34 @@ fn save_dialog_text(name: &str, untitled_line: Option<&str>) -> platform::SaveDi
 fn edited_since(revisions: &BTreeMap<u64, u64>, mut tabs: impl Iterator<Item = (u64, u64, bool)>) -> bool {
     tabs.any(|(id, revision, dirty)| dirty && revisions.get(&id) != Some(&revision))
 }
+/// Writes `text` as HTML next to the Markdown file `path` and returns a status note.
+fn export_html(storage: &LocalStorage, path: &Path, text: &Rope) -> String {
+    let path = path.with_extension("html");
+    let title = path.file_stem().unwrap_or_default().to_string_lossy();
+    let title = title.replace('&', "&amp;").replace('<', "&lt;");
+    let mut html = format!(
+        "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{title}</title>\n<style>body{{max-width:44rem;margin:2rem auto;padding:0 1rem;font:16px/1.6 system-ui,sans-serif}}pre,code{{background:#8881}}pre{{padding:.75rem;overflow:auto}}table{{border-collapse:collapse}}td,th{{border:1px solid #8886;padding:.25rem .5rem}}</style>\n"
+    );
+    let options = pulldown_cmark::Options::ENABLE_TABLES
+        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+        | pulldown_cmark::Options::ENABLE_TASKLISTS;
+    let source = text.to_string();
+    pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new_ext(&source, options));
+    // An earlier export is never overwritten. The write is atomic, so a failed
+    // export leaves no empty or partial file that would block the next one.
+    let result = if storage.is_file(&path) {
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    } else {
+        storage.write(&path, &Rope::from_str(&html))
+    };
+    match result {
+        Ok(()) => format!("Exported {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            format!("{} exists. Delete or rename it, then export again.", path.display())
+        }
+        Err(error) => format!("Cannot export: {error}"),
+    }
+}
 /// Moves the outline folds of tab `id` with their heading lines through `edits`. A fold whose
 /// line was removed or joined to another line is dropped.
 fn shift_folds(folded: &mut BTreeSet<(u64, usize)>, id: u64, edits: &[LineEdit]) {
@@ -497,6 +534,11 @@ fn shift_folds(folded: &mut BTreeSet<(u64, usize)>, id: u64, edits: &[LineEdit])
 /// the first changed line of that edit.
 fn shift_line(line: usize, edits: &[LineEdit]) -> usize {
     edits.iter().fold(line, |line, edit| edit.map(line).unwrap_or(edit.start))
+}
+/// True when a waiting quit saw tab `id` at `revision` (see `App::quit_waiting`). The user
+/// saved or discarded these edits when choosing Quit, so autosave must not write them.
+fn seen_at_quit(quit_waiting: Option<&BTreeMap<u64, u64>>, id: u64, revision: u64) -> bool {
+    quit_waiting.is_some_and(|revisions| revisions.get(&id) == Some(&revision))
 }
 /// File events of tabs outside the workspace. A save or a copy gives many events, so the
 /// file is read once, when the events stop (like `workspace::ChangeBatch`).
@@ -579,6 +621,25 @@ mod helper_tests {
         assert!(!edited_since(&revisions, [(1, 6, false), (3, 0, false)].into_iter()));
         assert!(edited_since(&revisions, [(1, 6, true)].into_iter()));
         assert!(edited_since(&revisions, [(3, 1, true)].into_iter()));
+        // Autosave does not write the edits that the quit saw (they can be discarded edits).
+        assert!(seen_at_quit(Some(&revisions), 1, 5));
+        assert!(!seen_at_quit(Some(&revisions), 1, 6));
+        assert!(!seen_at_quit(Some(&revisions), 3, 0));
+        assert!(!seen_at_quit(None, 1, 5));
+    }
+    #[test]
+    fn html_export_writes_once_and_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(dir.path().to_path_buf());
+        let text = Rope::from_str("# A & B\n\ntext");
+        let note = export_html(&storage, Path::new("notes.md"), &text);
+        assert_eq!(note, format!("Exported {}", Path::new("notes.html").display()));
+        let html = std::fs::read_to_string(dir.path().join("notes.html")).unwrap();
+        assert!(html.contains("<title>notes</title>") && html.contains("<h1>A &amp; B</h1>"), "{html}");
+        // An earlier export is never overwritten.
+        let again = export_html(&storage, Path::new("notes.md"), &Rope::from_str("other"));
+        assert!(again.ends_with("exists. Delete or rename it, then export again."), "{again}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("notes.html")).unwrap(), html);
     }
     #[test]
     fn a_dropped_folder_opens_alone_as_the_workspace() {
@@ -601,6 +662,12 @@ mod helper_tests {
         assert_eq!(files.files.len(), 1);
         assert!(files.files[0].is_some());
         assert_eq!(files.notes, ["Only Markdown files can be opened: x.png"]);
+        // A folder with a Markdown name is a folder too.
+        let named = dir.path().join("book.md");
+        std::fs::create_dir(&named).unwrap();
+        let book = resolve_paths(std::slice::from_ref(&named), &[], None);
+        assert_eq!(book.folder, Some(platform::plain_path(&named.canonicalize().unwrap())));
+        assert!(book.files.is_empty() && book.notes.is_empty());
         let gone = resolve_paths(&[], &[dir.path().join("missing")], None);
         assert!(gone.folder.is_none() && gone.files.is_empty());
         assert_eq!(gone.notes, ["Only Markdown files can be opened: missing"]);
@@ -838,6 +905,7 @@ impl App {
             tab_changes: None,
             running: Vec::new(),
             waiting_saves: BTreeSet::new(),
+            write_threads: 0,
             quit_waiting: None,
         }
     }
@@ -989,7 +1057,11 @@ impl App {
         self.generation += 1;
         self.root = Some(root.clone());
         self.storage = Some(Arc::new(LocalStorage::new(root)));
-        self.watcher = None;
+        // Stopping a watcher can wait for its thread. Events of the old one are ignored by
+        // their generation.
+        if let Some(old) = self.watcher.take() {
+            std::thread::spawn(move || drop(old));
+        }
         self.tree.clear();
         self.files = Arc::new(Vec::new());
         // Until the index arrives, the size of the folder is not known.
@@ -1316,13 +1388,16 @@ impl App {
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         let (markdown, other): (Vec<_>, Vec<_>) =
             paths.into_iter().partition(|path| workspace::markdown_file(path));
+        // Only indexed files are known to be files without reading the disk.
         let inside: Option<Vec<PathBuf>> = markdown
             .iter()
             .map(|path| self.root.as_deref().and_then(|root| platform::relative_to(root, path)))
+            .map(|relative| relative.filter(|relative| self.files.binary_search(relative).is_ok()))
             .collect();
         // All files of the batch go to the worker when one is outside the workspace, so that
-        // `open_resolved` picks the workspace for all of them. The other paths can be folders,
-        // which only the worker can find out, because that reads the disk.
+        // `open_resolved` picks the workspace for all of them. The other paths can be folders
+        // (also with a Markdown name), which only the worker can find out, because that reads
+        // the disk.
         if let (true, Some(inside)) = (other.is_empty(), inside) {
             for relative in inside {
                 self.open_relative(relative, None);
@@ -1908,6 +1983,7 @@ impl App {
         }
         let generation = self.generation;
         let proxy = self.proxy.clone();
+        self.write_threads += 1;
         std::thread::spawn(move || {
             // The event must come also after a panic: saves and a quit wait for it.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1933,7 +2009,7 @@ impl App {
                 self.overlay = None;
                 self.open_relative(path, None);
             }
-            Action::Heading(line) => self.jump_to_line(line),
+            Action::Heading(line) => self.jump_to_heading(line),
             Action::Match(found) => {
                 let kind = self.overlay.as_ref().map(|o| o.kind.clone());
                 if kind == Some(Kind::FolderSearch) {
@@ -2194,7 +2270,12 @@ impl App {
             self.overlay = None;
             match kind {
                 Kind::Close(id) => self.close_tab(id, true),
-                Kind::Quit => self.quit(),
+                Kind::Quit => {
+                    // The edits are saved or discarded now. A save that still waits for a rename
+                    // or delete would write discarded edits while the quit waits.
+                    self.waiting_saves.clear();
+                    self.quit();
+                }
                 Kind::ChangeWorkspace(root) => {
                     self.clear_tabs();
                     self.set_workspace(root);
@@ -2243,10 +2324,13 @@ impl App {
             self.save_next_untitled();
         }
     }
-    /// True while a rename, delete or save runs, or a save waits for one. Quit waits for them,
-    /// because the process can end before the file operation is done.
+    /// True while a file operation or a save runs, or a save waits for one. Quit waits for
+    /// them, because the process can end before the file operation is done.
     fn file_work_running(&self) -> bool {
-        !self.running.is_empty() || !self.waiting_saves.is_empty() || self.tabs.values().any(|t| t.saving)
+        self.write_threads > 0
+            || !self.running.is_empty()
+            || !self.waiting_saves.is_empty()
+            || self.tabs.values().any(|t| t.saving)
     }
     /// Closes the app after the unsaved edits were saved or discarded: writes the session and
     /// exits. While file operations run, it waits for them (see `continue_quit`).
@@ -2258,7 +2342,7 @@ impl App {
         }
         let revisions = self.tabs.iter().map(|(&id, tab)| (id, tab.document.revision)).collect();
         self.quit_waiting = Some(revisions);
-        self.status = "Closing when the rename, delete or save is done. Quit again to close now.".into();
+        self.status = "Closing when the file operations and saves are done. Quit again to close now.".into();
         self.redraw();
     }
     /// Continues a quit that waits, once no file operation runs. Edits made while it waited
@@ -2319,6 +2403,15 @@ impl App {
             tab.view.top = position;
         }
         self.overlay = None;
+    }
+    /// Shows the heading on `line` of the block index. The index can be older than the text,
+    /// so the line moves with the edits that the index does not show yet.
+    fn jump_to_heading(&mut self, line: usize) {
+        let line = self
+            .active_id()
+            .and_then(|id| self.tabs.get(&id))
+            .map_or(line, |tab| shift_line(line, tab.document.line_edits()));
+        self.jump_to_line(line);
     }
     fn submit_name(&mut self, kind: Kind, query: String) {
         let text = query.trim().replace('\\', "/");
@@ -2893,33 +2986,15 @@ impl App {
                     };
                     let (storage, text, proxy) =
                         (storage.clone(), tab.document.text.clone(), self.proxy.clone());
-                    let path = path.with_extension("html");
+                    let path = path.clone();
+                    // Quit waits for the export, like for a file operation.
+                    self.write_threads += 1;
                     std::thread::spawn(move || {
-                        let title = path.file_stem().unwrap_or_default().to_string_lossy();
-                        let title = title.replace('&', "&amp;").replace('<', "&lt;");
-                        let mut html = format!(
-                            "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{title}</title>\n<style>body{{max-width:44rem;margin:2rem auto;padding:0 1rem;font:16px/1.6 system-ui,sans-serif}}pre,code{{background:#8881}}pre{{padding:.75rem;overflow:auto}}table{{border-collapse:collapse}}td,th{{border:1px solid #8886;padding:.25rem .5rem}}</style>\n"
-                        );
-                        let options = pulldown_cmark::Options::ENABLE_TABLES
-                            | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
-                            | pulldown_cmark::Options::ENABLE_TASKLISTS;
-                        let source = text.to_string();
-                        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new_ext(&source, options));
-                        // An earlier export is never overwritten. The write is atomic, so a failed
-                        // export leaves no empty or partial file that would block the next one.
-                        let result = if storage.is_file(&path) {
-                            Err(std::io::ErrorKind::AlreadyExists.into())
-                        } else {
-                            storage.write(&path, &Rope::from_str(&html))
-                        };
-                        let message = match result {
-                            Ok(()) => format!("Exported {}", path.display()),
-                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                                format!("{} exists. Delete or rename it, then export again.", path.display())
-                            }
-                            Err(error) => format!("Cannot export: {error}"),
-                        };
-                        let _ = proxy.send_event(UserEvent::Error(message));
+                        // The event must come also after a panic: a quit waits for it.
+                        let export = || export_html(&storage, &path, &text);
+                        let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(export))
+                            .unwrap_or_else(|_| "The export stopped because of an error.".into());
+                        let _ = proxy.send_event(UserEvent::Exported(message));
                     });
                 }
             }
@@ -3440,7 +3515,8 @@ impl App {
         let mut save = Vec::new();
         if self.settings.autosave {
             for (&id, tab) in &self.tabs {
-                if !tab.loading
+                if !seen_at_quit(self.quit_waiting.as_ref(), id, tab.document.revision)
+                    && !tab.loading
                     && !tab.failed
                     && !tab.saving
                     && tab.path.is_some()
@@ -3933,7 +4009,7 @@ impl App {
                         }
                     }
                 } else {
-                    self.jump_to_line(line);
+                    self.jump_to_heading(line);
                 }
             }
             Some(Hit::Row(index)) => {
@@ -4185,6 +4261,10 @@ impl ApplicationHandler<UserEvent> for App {
         self.autosave(event_loop);
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        // Each file operation or export thread sends one result, also for an older workspace.
+        if matches!(event, UserEvent::Operation(..) | UserEvent::Exported(_)) {
+            self.write_threads = self.write_threads.saturating_sub(1);
+        }
         match event {
             UserEvent::OpenResolved(resolved) => self.open_resolved(resolved),
             UserEvent::Chosen(Some(root), Choose::Folder) => self.switch_workspace(root),
@@ -4230,7 +4310,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(tab) = self.tabs.get_mut(&id) {
                     tab.path = Some(relative);
                     tab.root = Some(root);
-                    tab.watcher = None;
+                    // Stopping a watcher can wait for its thread.
+                    if let Some(old) = tab.watcher.take() {
+                        std::thread::spawn(move || drop(old));
+                    }
                     tab.storage = Some(storage);
                     tab.guard_save = false;
                     tab.disk_epoch += 1;
@@ -4609,7 +4692,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 Err(error) => self.status = error,
             },
-            UserEvent::Error(error) => self.status = error,
+            UserEvent::Error(error) | UserEvent::Exported(error) => self.status = error,
             UserEvent::Replaced(id, document, revision, carets, result) => {
                 if let Some(tab) = self.tabs.get_mut(&id) {
                     if tab.document.revision != revision || tab.document.id != document {
