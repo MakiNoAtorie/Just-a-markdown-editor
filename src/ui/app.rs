@@ -1,6 +1,7 @@
 use crate::{
     APP_NAME,
     core::{
+        buffer::{Document, LineEdit},
         commands::{self, COMMANDS, Command},
         config::{Session, SessionSplit, SessionTab, Settings, WindowState},
         markdown::{self, BlockIndex},
@@ -478,6 +479,25 @@ fn save_dialog_text(name: &str, untitled_line: Option<&str>) -> platform::SaveDi
 fn edited_since(revisions: &BTreeMap<u64, u64>, mut tabs: impl Iterator<Item = (u64, u64, bool)>) -> bool {
     tabs.any(|(id, revision, dirty)| dirty && revisions.get(&id) != Some(&revision))
 }
+/// Moves the outline folds of tab `id` with their heading lines through `edits`. A fold whose
+/// line was removed or joined to another line is dropped.
+fn shift_folds(folded: &mut BTreeSet<(u64, usize)>, id: u64, edits: &[LineEdit]) {
+    if edits.is_empty() {
+        return;
+    }
+    let lines: Vec<usize> = folded.range((id, 0)..=(id, usize::MAX)).map(|(_, line)| *line).collect();
+    for line in lines {
+        folded.remove(&(id, line));
+        if let Some(line) = edits.iter().try_fold(line, |line, edit| edit.map(line)) {
+            folded.insert((id, line));
+        }
+    }
+}
+/// Moves a line through `edits`. A line that was removed or joined to another line goes to
+/// the first changed line of that edit.
+fn shift_line(line: usize, edits: &[LineEdit]) -> usize {
+    edits.iter().fold(line, |line, edit| edit.map(line).unwrap_or(edit.start))
+}
 /// File events of tabs outside the workspace. A save or a copy gives many events, so the
 /// file is read once, when the events stop (like `workspace::ChangeBatch`).
 struct TabChanges {
@@ -504,6 +524,35 @@ impl TabChanges {
 #[cfg(test)]
 mod helper_tests {
     use super::*;
+    #[test]
+    fn outline_folds_move_with_their_headings() {
+        let mut doc = Document::new(Rope::from_str("a\n# One\n## Two\n# Three"));
+        let mut index = BlockIndex::default();
+        index.update_range(&doc.text, 0..doc.text.len_lines());
+        doc.take_line_edits();
+        let mut folded: BTreeSet<(u64, usize)> = [(1, 1), (1, 3), (2, 1)].into();
+        // Enter above the folded headings, then Enter at the start of "# Three", in two
+        // edits that the index sees at once (the result of the first edit came too late).
+        doc.select(1, false);
+        doc.enter();
+        doc.select(doc.text.line_to_char(4), false);
+        doc.enter();
+        index.update_range(&doc.text, 1..doc.text.len_lines());
+        let edits = doc.take_line_edits();
+        shift_folds(&mut folded, 1, &edits);
+        // The folds of the other tab stay.
+        assert_eq!(folded, [(1, 2), (1, 5), (2, 1)].into());
+        assert!(index.headings.contains(2) && index.headings.contains(5));
+        assert_eq!(shift_line(4, &edits), 6);
+        // A removed heading line takes its fold with it; the outline top goes to the edit.
+        doc.replace(doc.text.line_to_char(2)..doc.text.line_to_char(3), "");
+        let edits = doc.take_line_edits();
+        shift_folds(&mut folded, 1, &edits);
+        assert_eq!(folded, [(1, 4), (2, 1)].into());
+        assert_eq!(shift_line(2, &edits), 2);
+        assert_eq!(shift_line(5, &edits), 4);
+        assert_eq!(shift_line(0, &[]), 0);
+    }
     #[test]
     fn save_as_dialogs_say_which_tab_they_save() {
         let named = save_dialog_text("notes.md", None);
@@ -1181,7 +1230,11 @@ impl App {
         // The text comes from a complete read, so an earlier failed load no longer blocks saves.
         tab.failed = false;
         let cursor = tab.document.cursor;
-        let old = std::mem::replace(&mut tab.document, crate::core::buffer::Document::new(text));
+        let mut old = std::mem::replace(&mut tab.document, Document::new(text));
+        // Outline folds move with the index, which still shows the old text and its edits.
+        let mut edits = old.take_line_edits();
+        edits.push(LineEdit::between(&old.text, &tab.document.text));
+        tab.document.continue_line_edits(edits);
         // `top` is a char index: keep the view on the same line and column of the new text.
         let lines = 0..tab.document.text.len_lines();
         tab.view.follow_edit(&old.text, &tab.document.text, lines);
@@ -4305,6 +4358,15 @@ impl ApplicationHandler<UserEvent> for App {
                     if tab.document.revision == revision && tab.disk_epoch == epoch {
                         let old = std::mem::replace(&mut tab.blocks, blocks);
                         std::thread::spawn(move || drop(old));
+                        // The outline folds and the outline scroll hold lines of the shown
+                        // index, so they move with it: by all edits since the last index.
+                        // Results for older revisions are dropped above, so the edits wait here
+                        // until the index shows them.
+                        let edits = tab.document.take_line_edits();
+                        shift_folds(&mut self.folded, id, &edits);
+                        if self.outline_tab == Some(id) {
+                            self.outline_top = shift_line(self.outline_top, &edits);
+                        }
                     }
                 }
             }

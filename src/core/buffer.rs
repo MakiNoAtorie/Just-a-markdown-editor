@@ -35,6 +35,71 @@ impl Edit {
     }
 }
 
+/// How one edit moved the lines of a text, so that marks on lines (outline folds) can follow
+/// their lines.
+///
+/// A line keeps its identity while its first character is kept and still starts a line.
+/// Lines before `start` keep their number. The lines from `start` to `end` lose their
+/// identity: their first character was removed, or it is now in the middle of a line. Line
+/// `end` and the lines after it move by `delta`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineEdit {
+    pub start: usize,
+    pub end: usize,
+    pub delta: isize,
+}
+
+impl LineEdit {
+    /// The edit that replaced the characters `range` of `before` with `inserted` characters,
+    /// which gave `after`.
+    pub fn replace(before: &Rope, range: Range<usize>, inserted: usize, after: &Rope) -> Self {
+        let first = before.char_to_line(range.start);
+        let last = before.char_to_line(range.end);
+        // The first line keeps its first character unless the edit starts on it.
+        let start = if before.line_to_char(first) == range.start { first } else { first + 1 };
+        // The line that holds the end of the edit is kept when the edit ends exactly at its
+        // start, and that character still starts a line after the edit.
+        let next = range.start + inserted;
+        let kept = before.line_to_char(last) == range.end
+            && after.line_to_char(after.char_to_line(next)) == next;
+        let end = if kept { last } else { last + 1 };
+        Self {
+            start,
+            end: end.max(start),
+            delta: after.len_lines() as isize - before.len_lines() as isize,
+        }
+    }
+    /// The edit that changes `before` into `after`, from the lines that are the same at the
+    /// start and at the end of both texts. Used when a text is replaced as a whole.
+    pub fn between(before: &Rope, after: &Rope) -> Self {
+        let (old, new) = (before.len_lines(), after.len_lines());
+        let same_start = before.lines().zip(after.lines()).take_while(|(a, b)| a == b).count();
+        let room = old.min(new) - same_start;
+        let same_end = before
+            .lines_at(old)
+            .reversed()
+            .zip(after.lines_at(new).reversed())
+            .take(room)
+            .take_while(|(a, b)| a == b)
+            .count();
+        Self {
+            start: same_start,
+            end: old - same_end,
+            delta: new as isize - old as isize,
+        }
+    }
+    /// The new number of `line`, or None when the line lost its identity.
+    pub fn map(&self, line: usize) -> Option<usize> {
+        if line < self.start {
+            Some(line)
+        } else if line < self.end {
+            None
+        } else {
+            line.checked_add_signed(self.delta)
+        }
+    }
+}
+
 pub struct Document {
     /// Unique for each document. A text that is loaded from disk again gets a new document,
     /// so work that started on the old text can tell that its text is gone.
@@ -45,6 +110,8 @@ pub struct Document {
     pub revision: u64,
     pub line_ending: &'static str,
     pub changed: Range<usize>,
+    /// The line moves of the edits since the last `take_line_edits`, oldest first.
+    line_edits: Vec<LineEdit>,
     undo: VecDeque<Edit>,
     undo_bytes: usize,
     redo: Vec<Edit>,
@@ -76,6 +143,7 @@ impl Document {
             revision: 0,
             line_ending,
             changed: 0..1,
+            line_edits: Vec::new(),
             undo: VecDeque::new(),
             undo_bytes: 0,
             redo: Vec::new(),
@@ -103,6 +171,16 @@ impl Document {
         self.saved.append(chunk.clone());
         self.text.append(chunk);
     }
+    /// The line moves of all edits since the last call, oldest first.
+    pub fn take_line_edits(&mut self) -> Vec<LineEdit> {
+        std::mem::take(&mut self.line_edits)
+    }
+    /// Adds line moves that happened before the edits of this document; for a document that
+    /// replaces another one with a new version of its text.
+    pub fn continue_line_edits(&mut self, mut earlier: Vec<LineEdit>) {
+        earlier.append(&mut self.line_edits);
+        self.line_edits = earlier;
+    }
     pub fn select(&mut self, cursor: usize, extend: bool) {
         self.cursor = cursor.min(self.text.len_chars());
         if !extend {
@@ -121,11 +199,14 @@ impl Document {
         let changed_line = self.text.char_to_line(range.start);
         let before = (self.cursor, self.anchor);
         let removed = self.text.slice(range.clone()).into();
+        let old = self.text.clone();
         let tail = self.text.split_off(range.end);
         self.text.remove(range.start..);
         self.text.append(inserted.clone());
         self.text.append(tail);
-        self.cursor = range.start + inserted.len_chars();
+        let inserted_chars = inserted.len_chars();
+        self.line_edits.push(LineEdit::replace(&old, range.clone(), inserted_chars, &self.text));
+        self.cursor = range.start + inserted_chars;
         self.anchor = self.cursor;
         self.changed = changed_line..self.text.char_to_line(self.cursor) + 1;
         self.push_undo(Edit {
@@ -181,10 +262,13 @@ impl Document {
     }
     fn apply(&mut self, start: usize, count: usize, replacement: &Rope, caret: (usize, usize)) {
         let changed_line = self.text.char_to_line(start);
+        let old = self.text.clone();
         let tail = self.text.split_off(start + count);
         self.text.remove(start..);
         self.text.append(replacement.clone());
         self.text.append(tail);
+        let edit = LineEdit::replace(&old, start..start + count, replacement.len_chars(), &self.text);
+        self.line_edits.push(edit);
         (self.cursor, self.anchor) = caret;
         self.changed = changed_line..self.text.char_to_line(start + replacement.len_chars()) + 1;
         self.revision += 1;
@@ -712,6 +796,76 @@ pub fn word_count(text: ropey::RopeSlice) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The new line of each old line after one replace of `range` with `text` in `before`.
+    fn moved_lines(before: &str, range: Range<usize>, text: &str) -> Vec<Option<usize>> {
+        let mut doc = Document::new(Rope::from_str(before));
+        let lines = doc.text.len_lines();
+        doc.replace(range, text);
+        let edits = doc.take_line_edits();
+        assert_eq!(edits.len(), 1);
+        assert!(doc.take_line_edits().is_empty());
+        (0..lines).map(|line| edits[0].map(line)).collect()
+    }
+    #[test]
+    fn line_edits_follow_the_first_character_of_each_line() {
+        // Enter at the end of the line above a heading moves the heading down.
+        assert_eq!(moved_lines("a\n# H\nb", 1..1, "\n"), [Some(0), Some(2), Some(3)]);
+        // Enter at the start of the heading line moves it down too.
+        assert_eq!(moved_lines("a\n# H\nb", 2..2, "\n"), [Some(0), Some(2), Some(3)]);
+        // Enter in the middle of a line keeps that line.
+        assert_eq!(moved_lines("# H\nb", 1..1, "\n"), [Some(0), Some(2)]);
+        // Backspace at the start of a heading after an empty line: the empty line goes.
+        assert_eq!(moved_lines("a\n\n# H", 2..3, ""), [Some(0), None, Some(1)]);
+        // Backspace at the start of a heading after text joins the heading to that text.
+        assert_eq!(moved_lines("a\n# H\nb", 1..2, ""), [Some(0), None, Some(1)]);
+        // Removed whole lines.
+        assert_eq!(moved_lines("a\nb\nc\n# H", 2..6, ""), [Some(0), None, None, Some(1)]);
+        // Text typed before the first character: the line start is now in the middle.
+        assert_eq!(moved_lines("# H\nb", 0..0, "x"), [None, Some(1)]);
+        // Inserted lines that end with a line break keep the line after them.
+        assert_eq!(moved_lines("# H\nb", 0..0, "x\ny\n"), [Some(2), Some(3)]);
+        // A selection over two lines replaced with one line of text.
+        assert_eq!(moved_lines("a\nb\nc\nd", 1..5, "x"), [Some(0), None, None, Some(1)]);
+        // CRLF: a new line break, and a "\r" that joins an "\n" into one line break.
+        assert_eq!(moved_lines("a\r\n# H", 1..1, "\r\n"), [Some(0), Some(2)]);
+        assert_eq!(moved_lines("a\n# H", 1..1, "\r"), [Some(0), Some(1)]);
+        // An edit at the end of the text.
+        assert_eq!(moved_lines("a\nb", 3..3, "\nc"), [Some(0), Some(1)]);
+    }
+    #[test]
+    fn undo_and_redo_report_their_line_edits() {
+        let mut doc = Document::new(Rope::from_str("a\n# H"));
+        doc.select(1, false);
+        doc.enter();
+        doc.undo();
+        doc.redo();
+        let edits = doc.take_line_edits();
+        assert_eq!(edits.len(), 3);
+        let line = edits.iter().try_fold(1, |line, edit| edit.map(line));
+        assert_eq!(line, Some(2));
+        assert_eq!(edits[1].map(2), Some(1));
+    }
+    #[test]
+    fn a_replaced_text_keeps_the_lines_that_are_the_same() {
+        let edit = |a: &str, b: &str| LineEdit::between(&Rope::from_str(a), &Rope::from_str(b));
+        let added = edit("a\n# H\nb\n", "z\na\n# H\nb\n");
+        assert_eq!((added.map(0), added.map(1), added.map(3)), (Some(1), Some(2), Some(4)));
+        let changed = edit("a\nb\nc", "a\nX\nc");
+        assert_eq!((changed.map(0), changed.map(1), changed.map(2)), (Some(0), None, Some(2)));
+        let removed = edit("a\nb\nc\nd", "a\nd");
+        assert_eq!((removed.map(1), removed.map(2), removed.map(3)), (None, None, Some(1)));
+        let same = edit("a\nb", "a\nb");
+        assert_eq!((same.map(0), same.map(1)), (Some(0), Some(1)));
+        // Repeated lines are not counted twice by the start and the end.
+        let repeated = edit("x\nx\n", "x\nx\nx\n");
+        assert_eq!((repeated.map(0), repeated.map(1), repeated.map(2)), (Some(0), Some(1), Some(3)));
+        let mut doc = Document::new(Rope::from_str("b"));
+        doc.continue_line_edits(vec![added]);
+        doc.replace(0..0, "\n");
+        let edits = doc.take_line_edits();
+        assert_eq!(edits[0], added);
+        assert_eq!(edits.len(), 2);
+    }
     #[test]
     fn edits_keep_unicode_and_original_endings() {
         let mut doc = Document::new(Rope::from_str("- café\r\n日本語"));
