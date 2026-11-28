@@ -390,16 +390,25 @@ impl Clipboard {
     }
 }
 
+/// What a Save as dialog shows: its title and the file name it starts with.
+pub struct SaveDialog {
+    pub title: String,
+    pub name: String,
+}
+
+/// Shows the Open file dialog, or the Save as dialog when `save` is given.
 #[cfg(windows)]
-pub fn choose_file(save: bool, owner: usize) -> Option<PathBuf> {
+pub fn choose_file(save: Option<&SaveDialog>, owner: usize) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut name = vec![0u16; 32768];
-    if save {
-        for (index, c) in "Untitled.md".encode_utf16().enumerate() {
-            name[index] = c;
+    if let Some(save) = save {
+        // Keep the closing NUL inside the buffer.
+        for (slot, c) in name.iter_mut().zip(save.name.encode_utf16().take(32767)) {
+            *slot = c;
         }
     }
+    let title: Option<Vec<u16>> = save.map(|save| save.title.encode_utf16().chain([0]).collect());
     let filter: Vec<u16> = "Markdown (*.md;*.markdown;*.mdown;*.mkd)\0*.md;*.markdown;*.mdown;*.mkd\0All files\0*.*\0\0"
         .encode_utf16()
         .collect();
@@ -411,16 +420,17 @@ pub fn choose_file(save: bool, owner: usize) -> Option<PathBuf> {
     dialog.nMaxFile = name.len() as u32;
     dialog.lpstrFilter = filter.as_ptr();
     dialog.lpstrDefExt = extension.as_ptr();
+    dialog.lpstrTitle = title.as_ref().map_or(std::ptr::null(), |title| title.as_ptr());
     dialog.Flags = OFN_EXPLORER
         | OFN_NOCHANGEDIR
         | OFN_PATHMUSTEXIST
-        | if save {
+        | if save.is_some() {
             OFN_OVERWRITEPROMPT
         } else {
             OFN_FILEMUSTEXIST
         };
     let selected = unsafe {
-        if save {
+        if save.is_some() {
             GetSaveFileNameW(&mut dialog)
         } else {
             GetOpenFileNameW(&mut dialog)
@@ -434,14 +444,17 @@ pub fn choose_file(save: bool, owner: usize) -> Option<PathBuf> {
     }
 }
 #[cfg(target_os = "macos")]
-pub fn choose_file(save: bool, _: usize) -> Option<PathBuf> {
-    let script = if save {
-        "POSIX path of (choose file name default name \"Untitled.md\")"
-    } else {
-        "POSIX path of (choose file)"
+pub fn choose_file(save: Option<&SaveDialog>, _: usize) -> Option<PathBuf> {
+    let script = match save {
+        Some(save) => format!(
+            "POSIX path of (choose file name with prompt {} default name {})",
+            applescript_text(&save.title),
+            applescript_text(&save.name)
+        ),
+        None => "POSIX path of (choose file)".into(),
     };
     let result = std::process::Command::new("osascript")
-        .args(["-e", script])
+        .args(["-e", &script])
         .output()
         .ok()?;
     if result.status.success() {
@@ -451,8 +464,21 @@ pub fn choose_file(save: bool, _: usize) -> Option<PathBuf> {
     }
 }
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn choose_file(_: bool, _: usize) -> Option<PathBuf> {
+pub fn choose_file(_: Option<&SaveDialog>, _: usize) -> Option<PathBuf> {
     None
+}
+/// `text` as an AppleScript string literal.
+#[cfg(any(target_os = "macos", test))]
+fn applescript_text(text: &str) -> String {
+    let mut literal = String::from('"');
+    for c in text.chars().filter(|c| !c.is_control()) {
+        if matches!(c, '"' | '\\') {
+            literal.push('\\');
+        }
+        literal.push(c);
+    }
+    literal.push('"');
+    literal
 }
 
 /// The icon that build.rs embeds as resource 1.
@@ -589,6 +615,13 @@ mod tests {
         assert_eq!(shell_safe_url(r#"https://a" -arg x"#), "https://a%22%20-arg%20x");
         assert_eq!(shell_safe_url("https://a/<b>^|\\`{}"), "https://a/%3Cb%3E%5E%7C%5C%60%7B%7D");
         assert_eq!(shell_safe_url("https://a/\u{a0}é"), "https://a/%C2%A0é");
+    }
+
+    #[test]
+    fn dialog_texts_are_quoted_for_applescript() {
+        assert_eq!(applescript_text("Save a.md as"), r#""Save a.md as""#);
+        assert_eq!(applescript_text(r#"say "hi" \ x"#), r#""say \"hi\" \\ x""#);
+        assert_eq!(applescript_text("a\nb"), r#""ab""#);
     }
 
     #[cfg(windows)]

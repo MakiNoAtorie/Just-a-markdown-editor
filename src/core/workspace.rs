@@ -85,6 +85,60 @@ pub fn may_change_index(path: &Path) -> bool {
     // The last name can be a file or a folder. With a skipped name, only a Markdown file is indexed.
     !skipped_folder(last) || markdown_file(path)
 }
+/// Whether the folder tree lists `entry`: folders and Markdown files, but not dot-names and
+/// not folders with the Windows hidden or system attribute, which `index` does not enter either.
+pub fn shown_in_tree(entry: &super::storage::Entry) -> bool {
+    let dot = entry.path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    if entry.directory {
+        !dot && !entry.hidden
+    } else {
+        !dot && markdown_file(&entry.path)
+    }
+}
+/// The folders to watch, without the root, when the index is partial and a recursive watch
+/// of the whole tree would be too large: the folders that the tree lists or shows, and the
+/// folders of open files. `files` are workspace-relative file paths.
+pub fn partial_watch<'a>(
+    folders: impl IntoIterator<Item = &'a Path>,
+    files: impl IntoIterator<Item = &'a Path>,
+) -> BTreeSet<PathBuf> {
+    let parents = files.into_iter().filter_map(Path::parent);
+    folders
+        .into_iter()
+        .chain(parents)
+        .map(|folder| folder.components().filter(|c| matches!(c, Component::Normal(_))).collect::<PathBuf>())
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .collect()
+}
+/// A file name for the Save as dialog of an untitled note, made from its first line:
+/// "# Shopping list" gives "Shopping list.md". Characters that Windows refuses are removed.
+/// None when the line gives no name that Windows accepts.
+pub fn suggested_name(first_line: &str) -> Option<String> {
+    let text = first_line.trim().trim_start_matches(['#', '>', '-', '*', '+', ' ', '\t']);
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { ' ' } else { c })
+        .collect();
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    let mut name = String::new();
+    for word in words {
+        // Long first lines give long names; keep about 60 characters of whole words.
+        if !name.is_empty() && name.chars().count() + 1 + word.chars().count() > 60 {
+            break;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.push_str(word);
+    }
+    let name: String = name.chars().take(60).collect();
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        return None;
+    }
+    let file = format!("{name}.md");
+    name_problem(Path::new(&file)).is_none().then_some(file)
+}
 /// Limits for `index`, so that a large folder (a drive root, a user folder or a network
 /// share) cannot keep the index busy.
 pub struct IndexLimits {
@@ -458,6 +512,46 @@ mod tests {
         assert!(none.files.is_empty() || none.complete);
         assert!(!may_change_index(Path::new("$Recycle.Bin/x.md")));
         assert!(!may_change_index(Path::new("AppData/Local/cache.dat")));
+    }
+    #[test]
+    fn the_tree_hides_dot_names_hidden_folders_and_other_files() {
+        let entry = |path: &str, directory: bool, hidden: bool| super::super::storage::Entry {
+            path: PathBuf::from(path),
+            directory,
+            link: false,
+            hidden,
+        };
+        assert!(shown_in_tree(&entry("notes", true, false)));
+        assert!(shown_in_tree(&entry("a/b.md", false, false)));
+        // A hidden file is indexed, so the tree shows it too.
+        assert!(shown_in_tree(&entry("b.md", false, true)));
+        assert!(!shown_in_tree(&entry("AppData", true, true)));
+        assert!(!shown_in_tree(&entry(".git", true, false)));
+        assert!(!shown_in_tree(&entry(".a.md", false, false)));
+        assert!(!shown_in_tree(&entry("image.png", false, false)));
+    }
+    #[test]
+    fn a_partial_watch_covers_listed_folders_and_folders_of_open_files() {
+        let folders = [Path::new("."), Path::new("docs"), Path::new("./docs/sub")];
+        let files = [Path::new("top.md"), Path::new("docs/a.md"), Path::new("other/deep/b.md")];
+        let watched = partial_watch(folders, files);
+        let expected: BTreeSet<PathBuf> = ["docs", "docs/sub", "other/deep"].into_iter().map(PathBuf::from).collect();
+        assert_eq!(watched, expected);
+        assert!(partial_watch([Path::new(".")], [Path::new("a.md")]).is_empty());
+    }
+    #[test]
+    fn untitled_notes_get_a_name_from_their_first_line() {
+        assert_eq!(suggested_name("# Shopping list").as_deref(), Some("Shopping list.md"));
+        assert_eq!(suggested_name("  - [x] a/b: c?  ").as_deref(), Some("[x] a b c.md"));
+        assert_eq!(suggested_name("End with dots...").as_deref(), Some("End with dots.md"));
+        assert_eq!(suggested_name("Café 日本語").as_deref(), Some("Café 日本語.md"));
+        assert_eq!(suggested_name("con"), None);
+        assert_eq!(suggested_name("###"), None);
+        assert_eq!(suggested_name(""), None);
+        let long = suggested_name(&"word ".repeat(40)).unwrap();
+        assert!(long.chars().count() <= 63 && long.ends_with("word.md"), "{long}");
+        let one = suggested_name(&"x".repeat(100)).unwrap();
+        assert_eq!(one.chars().count(), 63);
     }
     #[test]
     fn index_skips_folder_links() {

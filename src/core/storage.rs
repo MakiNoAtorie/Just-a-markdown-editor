@@ -208,6 +208,22 @@ impl LocalStorage {
         watcher.watch(&root, mode).map_err(io::Error::other)?;
         Ok(watcher)
     }
+    /// Like `watch` without `recursive`, but also watches each of `folders` (relative to the
+    /// root) without the folders below it. A folder that does not exist or that leaves the
+    /// workspace is not watched.
+    pub fn watch_folders(
+        &self,
+        folders: &[PathBuf],
+        changed: Arc<dyn Fn(PathBuf) + Send + Sync>,
+    ) -> io::Result<RecommendedWatcher> {
+        let mut watcher = self.watch(false, changed)?;
+        for folder in folders {
+            if let Ok(path) = self.resolve(folder) {
+                let _ = watcher.watch(&path, RecursiveMode::NonRecursive);
+            }
+        }
+        Ok(watcher)
+    }
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         check_name(to)?;
         let target = self.resolve(to)?;
@@ -453,6 +469,30 @@ mod tests {
         assert!(store.rename(Path::new("ok.md"), Path::new("ok.md.")).is_err());
         assert!(store.is_file(Path::new("ok.md")));
         assert!(!store.is_file(Path::new("missing.md")));
+    }
+    #[test]
+    fn listed_folders_are_watched_without_a_recursive_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("docs")).unwrap();
+        let store = LocalStorage::new(dir.path().to_path_buf());
+        let (sender, events) = std::sync::mpsc::channel();
+        let sender = std::sync::Mutex::new(sender);
+        let folders = [PathBuf::from("docs"), PathBuf::from("missing")];
+        let _watcher = store
+            .watch_folders(&folders, Arc::new(move |path| {
+                let _ = sender.lock().unwrap().send(path);
+            }))
+            .unwrap();
+        fs::write(dir.path().join("docs").join("a.md"), "x").unwrap();
+        let wanted = Path::new("docs").join("a.md");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = false;
+        while !seen && std::time::Instant::now() < deadline {
+            seen = events
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_ok_and(|path| path == wanted);
+        }
+        assert!(seen, "no event for the file in a watched folder");
     }
     #[test]
     fn large_rope_is_written_whole() {
