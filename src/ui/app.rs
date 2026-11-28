@@ -52,6 +52,7 @@ pub enum UserEvent {
     Saved(u64, u64, u64, Rope, Result<(), String>),
     Indexed(u64, u64, u64, BlockIndex),
     Fonts(fontdb::Database),
+    /// The workspace watcher and its `watch_version`.
     Watched(u64, notify::RecommendedWatcher),
     Changed(u64, PathBuf),
     External(u64, u64, u64, Rope),
@@ -71,9 +72,45 @@ pub enum UserEvent {
     ConfigWatch(notify::RecommendedWatcher),
     ConfigChanged,
     SettingsUpdated(Result<Settings, String>),
-    /// Files to open as (folder, file name), `None` for a file that cannot be opened, and
-    /// notes for the status bar from before the files were resolved.
-    OpenResolved(Vec<Option<(PathBuf, PathBuf)>>, Vec<String>),
+    OpenResolved(Resolved),
+}
+/// Files and folders from Open file, drag and drop or the command line, after the worker of
+/// `open_paths` read the disk.
+pub struct Resolved {
+    /// Files to open as (folder, file name), `None` for a file that cannot be opened.
+    files: Vec<Option<(PathBuf, PathBuf)>>,
+    /// A folder to open as the workspace. Then `files` is empty.
+    folder: Option<PathBuf>,
+    /// Notes for the status bar about the paths that are not opened.
+    notes: Vec<String>,
+}
+/// Sorts out the paths of `open_paths`: `markdown` have a Markdown extension, `other` are
+/// the rest. The first folder is opened as the workspace, and then nothing else is opened.
+/// This reads the disk.
+fn resolve_paths(markdown: &[PathBuf], other: &[PathBuf], current: Option<&Path>) -> Resolved {
+    let name = |path: &Path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    let (folders, others): (Vec<&PathBuf>, Vec<&PathBuf>) = other.iter().partition(|path| path.is_dir());
+    let mut notes = Vec::new();
+    if let Some(&first) = folders.first() {
+        let skipped = markdown.len() + other.len() - 1;
+        if skipped > 0 {
+            notes.push(format!("Only the folder {} is opened, not the {skipped} other items", name(first)));
+        }
+        // The canonical form also makes a relative command-line argument absolute.
+        let folder = first.canonicalize().ok().map(|folder| platform::plain_path(&folder));
+        if folder.is_none() {
+            notes.push(format!("Cannot open the folder {}", name(first)));
+        }
+        return Resolved { files: Vec::new(), folder, notes };
+    }
+    if let Some(&path) = others.first() {
+        notes.push(match others.len() {
+            1 => format!("Only Markdown files can be opened: {}", name(path)),
+            n => format!("Only Markdown files can be opened: {} and {} more", name(path), n - 1),
+        });
+    }
+    let files = markdown.iter().map(|path| platform::workspace_file(path, current)).collect();
+    Resolved { files, folder: None, notes }
 }
 #[derive(Clone, Copy)]
 pub enum Choose {
@@ -189,6 +226,11 @@ pub struct App {
     root: Option<PathBuf>,
     storage: Option<Arc<LocalStorage>>,
     watcher: Option<notify::RecommendedWatcher>,
+    /// Counts the workspace watchers that were started, so that only the newest one is kept.
+    watch_version: u64,
+    /// The folders that the workspace watcher watches without their subfolders, or None for a
+    /// recursive watch of the whole tree (see `update_watch`).
+    watch_scope: Option<BTreeSet<PathBuf>>,
     /// Workspace watcher events waiting for one batched refresh in `autosave`.
     changes: Option<workspace::ChangeBatch>,
     generation: u64,
@@ -269,6 +311,9 @@ pub struct App {
     dropped: Vec<PathBuf>,
     /// The tab whose Save as dialog is open. Only one dialog opens at a time.
     save_dialog: Option<u64>,
+    /// The open Save as dialog belongs to a waiting Close, Quit or Change workspace, so its
+    /// Cancel stops that action. A Save as that the user opened does not.
+    flow_dialog: bool,
     /// Outside-workspace tabs whose file changed, checked once the events stop.
     tab_changes: Option<TabChanges>,
     /// Renames and deletes that still run. Saves of the affected tabs wait, because they
@@ -276,6 +321,9 @@ pub struct App {
     running: Vec<FileOp>,
     /// Tabs whose save waits for a running rename or delete.
     waiting_saves: BTreeSet<u64>,
+    /// Quit waits for running renames, deletes and saves. Holds the revision of each tab when
+    /// Quit was chosen, so that edits made while it waits are not lost (see `continue_quit`).
+    quit_waiting: Option<BTreeMap<u64, u64>>,
 }
 /// Word around `pos` for double-click selection; scans at most 256 chars each way.
 fn word_bounds(text: &Rope, pos: usize) -> (usize, usize) {
@@ -396,6 +444,40 @@ fn recent_folders<'a>(recent: &'a [PathBuf], root: Option<&Path>) -> Vec<&'a Pat
         })
         .collect()
 }
+/// The first line of `text` that is not empty, at most 200 characters, among the first 50 lines.
+fn first_line(text: &Rope) -> String {
+    text.lines()
+        .take(50)
+        .map(|line| line.chars().take(200).collect::<String>().trim().to_string())
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+}
+/// The title and the first file name of the Save as dialog for the tab called `name`.
+/// For an untitled tab, `untitled_line` is the first line of its text: all untitled tabs
+/// have the same name, so the title quotes the line to show which tab the dialog saves.
+fn save_dialog_text(name: &str, untitled_line: Option<&str>) -> platform::SaveDialog {
+    match untitled_line.map(str::trim).filter(|line| !line.is_empty()) {
+        Some(line) => {
+            let mut excerpt: String = line.chars().take(40).collect();
+            if line.chars().count() > 40 {
+                excerpt.push('…');
+            }
+            platform::SaveDialog {
+                title: format!("Save the untitled note \"{excerpt}\" as"),
+                name: workspace::suggested_name(line).unwrap_or_else(|| name.into()),
+            }
+        }
+        None => platform::SaveDialog {
+            title: format!("Save {name} as"),
+            name: name.into(),
+        },
+    }
+}
+/// True when one of `tabs`, given as (id, revision, dirty), has unsaved edits that are not
+/// in `revisions`: a tab that is new or whose revision changed since then.
+fn edited_since(revisions: &BTreeMap<u64, u64>, mut tabs: impl Iterator<Item = (u64, u64, bool)>) -> bool {
+    tabs.any(|(id, revision, dirty)| dirty && revisions.get(&id) != Some(&revision))
+}
 /// File events of tabs outside the workspace. A save or a copy gives many events, so the
 /// file is read once, when the events stop (like `workspace::ChangeBatch`).
 struct TabChanges {
@@ -422,6 +504,58 @@ impl TabChanges {
 #[cfg(test)]
 mod helper_tests {
     use super::*;
+    #[test]
+    fn save_as_dialogs_say_which_tab_they_save() {
+        let named = save_dialog_text("notes.md", None);
+        assert_eq!((named.title.as_str(), named.name.as_str()), ("Save notes.md as", "notes.md"));
+        let empty = save_dialog_text("Untitled.md", Some("  "));
+        assert_eq!((empty.title.as_str(), empty.name.as_str()), ("Save Untitled.md as", "Untitled.md"));
+        let draft = save_dialog_text("Untitled.md", Some("# Shopping list"));
+        assert_eq!(draft.title, "Save the untitled note \"# Shopping list\" as");
+        assert_eq!(draft.name, "Shopping list.md");
+        let long = save_dialog_text("Untitled.md", Some(&"a".repeat(50)));
+        assert!(long.title.contains(&format!("{}…", "a".repeat(40))));
+        // A line that gives no usable file name keeps the tab name.
+        assert_eq!(save_dialog_text("Untitled.md", Some("nul")).name, "Untitled.md");
+        let text = Rope::from_str("\n  \n  First words  \nsecond\n");
+        assert_eq!(first_line(&text), "First words");
+        assert_eq!(first_line(&Rope::new()), "");
+    }
+    #[test]
+    fn a_waiting_quit_asks_again_only_for_newer_edits() {
+        let revisions = BTreeMap::from([(1, 5), (2, 7)]);
+        // The same revisions, dirty or not, were seen at Quit.
+        assert!(!edited_since(&revisions, [(1, 5, true), (2, 7, false)].into_iter()));
+        // A clean tab can change (a reload from disk) without unsaved edits.
+        assert!(!edited_since(&revisions, [(1, 6, false), (3, 0, false)].into_iter()));
+        assert!(edited_since(&revisions, [(1, 6, true)].into_iter()));
+        assert!(edited_since(&revisions, [(3, 1, true)].into_iter()));
+    }
+    #[test]
+    fn a_dropped_folder_opens_alone_as_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, file, image) = (dir.path().join("notes"), dir.path().join("a.md"), dir.path().join("x.png"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(&file, "a").unwrap();
+        std::fs::write(&image, "x").unwrap();
+        let canonical = platform::plain_path(&folder.canonicalize().unwrap());
+        let alone = resolve_paths(&[], std::slice::from_ref(&folder), None);
+        assert_eq!(alone.folder.as_ref(), Some(&canonical));
+        assert!(alone.files.is_empty() && alone.notes.is_empty());
+        let mixed = resolve_paths(std::slice::from_ref(&file), &[image.clone(), folder.clone()], None);
+        assert_eq!(mixed.folder, Some(canonical));
+        assert!(mixed.files.is_empty());
+        assert_eq!(mixed.notes, ["Only the folder notes is opened, not the 2 other items"]);
+        // Without a folder, files open and other files are reported.
+        let files = resolve_paths(std::slice::from_ref(&file), std::slice::from_ref(&image), None);
+        assert!(files.folder.is_none());
+        assert_eq!(files.files.len(), 1);
+        assert!(files.files[0].is_some());
+        assert_eq!(files.notes, ["Only Markdown files can be opened: x.png"]);
+        let gone = resolve_paths(&[], &[dir.path().join("missing")], None);
+        assert!(gone.folder.is_none() && gone.files.is_empty());
+        assert_eq!(gone.notes, ["Only Markdown files can be opened: missing"]);
+    }
     #[test]
     fn same_line_column_keeps_the_line_after_replace_all() {
         let before = Rope::from_str("a foo\nb foo\nc\n");
@@ -588,6 +722,8 @@ impl App {
             root: None,
             storage: None,
             watcher: None,
+            watch_version: 0,
+            watch_scope: None,
             changes: None,
             generation: 0,
             tree: BTreeMap::new(),
@@ -649,9 +785,11 @@ impl App {
             saved_window: None,
             dropped: Vec::new(),
             save_dialog: None,
+            flow_dialog: false,
             tab_changes: None,
             running: Vec::new(),
             waiting_saves: BTreeSet::new(),
+            quit_waiting: None,
         }
     }
     fn id(&mut self) -> u64 {
@@ -755,11 +893,20 @@ impl App {
             .window
             .as_ref()
             .map_or(0, |window| platform::window_owner(window));
+        let save = match choice {
+            Choose::Save(id) => {
+                let tab = self.tabs.get(&id);
+                let name = tab.map_or_else(|| "Untitled.md".into(), Tab::name);
+                let line = tab.filter(|t| t.path.is_none()).map(|t| first_line(&t.document.text));
+                Some(save_dialog_text(&name, line.as_deref()))
+            }
+            _ => None,
+        };
         std::thread::spawn(move || {
             let path = match choice {
                 Choose::Folder => platform::choose_folder(owner),
-                Choose::File => platform::choose_file(false, owner),
-                Choose::Save(_) => platform::choose_file(true, owner),
+                Choose::File => platform::choose_file(None, owner),
+                Choose::Save(_) => platform::choose_file(save.as_ref(), owner),
             };
             let path = path.and_then(|path| {
                 if matches!(choice, Choose::Save(_)) {
@@ -792,35 +939,70 @@ impl App {
         self.dirty_session();
         self.generation += 1;
         self.root = Some(root.clone());
-        let storage = Arc::new(LocalStorage::new(root));
-        self.storage = Some(storage.clone());
+        self.storage = Some(Arc::new(LocalStorage::new(root)));
         self.watcher = None;
         self.tree.clear();
         self.files = Arc::new(Vec::new());
+        // Until the index arrives, the size of the folder is not known.
+        self.index_partial = false;
         self.tree_top = 0;
         self.tree_selected = None;
         self.expanded = BTreeSet::from([PathBuf::from(".")]);
         self.list(PathBuf::from("."));
         self.index_files();
-        let generation = self.generation;
-        self.spawn_watch(
-            storage,
-            move |path| Some(UserEvent::Changed(generation, path)),
-            move |watcher| UserEvent::Watched(generation, watcher),
-        );
+        self.watch_scope = None;
+        self.watch_workspace();
         self.redraw();
     }
-    /// Starts a watcher for the whole storage tree off the UI thread;
-    /// `changed` maps each changed path to an optional event.
-    fn spawn_watch(
-        &self,
-        storage: Arc<LocalStorage>,
-        changed: impl Fn(PathBuf) -> Option<UserEvent> + Send + Sync + 'static,
-        watched: impl FnOnce(notify::RecommendedWatcher) -> UserEvent + Send + 'static,
-    ) {
-        self.spawn_watch_folder(storage, true, changed, watched);
+    /// Starts the workspace watcher off the UI thread: recursive, or for the folders of
+    /// `watch_scope`. The old watcher stays until the new one is ready.
+    fn watch_workspace(&mut self) {
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        self.watch_version += 1;
+        let (generation, version) = (self.generation, self.watch_version);
+        let folders: Option<Vec<PathBuf>> = self.watch_scope.as_ref().map(|scope| scope.iter().cloned().collect());
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let change_proxy = proxy.clone();
+            let changed: Arc<dyn Fn(PathBuf) + Send + Sync> = Arc::new(move |path| {
+                let _ = change_proxy.send_event(UserEvent::Changed(generation, path));
+            });
+            let watcher = match &folders {
+                None => storage.watch(true, changed),
+                Some(folders) => storage.watch_folders(folders, changed),
+            };
+            let _ = proxy.send_event(match watcher {
+                Ok(watcher) => UserEvent::Watched(version, watcher),
+                Err(error) => UserEvent::Error(format!("File watching unavailable: {error}")),
+            });
+        });
     }
-    /// Like `spawn_watch`, but watches only the storage root folder if `recursive` is not set.
+    /// A recursive watch of a very large folder (a partial index) gets the events of the whole
+    /// tree. Then only the root, the folders that the tree lists and the folders of open tabs
+    /// are watched, and the watch follows them. Call it after events; it does nothing when
+    /// the folders stay the same.
+    fn update_watch(&mut self) {
+        if !self.index_partial && self.watch_scope.is_none() {
+            return;
+        }
+        let scope = self.index_partial.then(|| {
+            let folders = self.tree.keys().chain(&self.expanded).map(PathBuf::as_path);
+            let files = self
+                .tabs
+                .values()
+                .filter(|tab| tab.root == self.root)
+                .filter_map(|tab| tab.path.as_deref());
+            workspace::partial_watch(folders, files)
+        });
+        if scope != self.watch_scope {
+            self.watch_scope = scope;
+            self.watch_workspace();
+        }
+    }
+    /// Watches the storage root folder off the UI thread, and the folders below it if
+    /// `recursive` is set. `changed` maps each changed path to an optional event.
     fn spawn_watch_folder(
         &self,
         storage: Arc<LocalStorage>,
@@ -854,10 +1036,7 @@ impl App {
             let generation = self.generation;
             std::thread::spawn(move || match storage.list(&folder) {
                 Ok(mut entries) => {
-                    entries.retain(|e| {
-                        let hidden = e.path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
-                        !hidden && (e.directory || workspace::markdown_file(&e.path))
-                    });
+                    entries.retain(workspace::shown_in_tree);
                     entries.sort_by_key(|e| (!e.directory, e.path.clone()));
                     let _ = proxy.send_event(UserEvent::Listed(generation, folder, entries));
                 }
@@ -1084,26 +1263,16 @@ impl App {
     fn open_paths(&mut self, paths: Vec<PathBuf>) {
         let (markdown, other): (Vec<_>, Vec<_>) =
             paths.into_iter().partition(|path| workspace::markdown_file(path));
-        let mut notes = Vec::new();
-        if let Some(path) = other.first() {
-            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-            notes.push(match other.len() {
-                1 => format!("Only Markdown files can be opened: {name}"),
-                n => format!("Only Markdown files can be opened: {name} and {} more", n - 1),
-            });
-        }
         let inside: Option<Vec<PathBuf>> = markdown
             .iter()
             .map(|path| self.root.as_deref().and_then(|root| platform::relative_to(root, path)))
             .collect();
         // All files of the batch go to the worker when one is outside the workspace, so that
-        // `open_resolved` picks the workspace for all of them.
-        if let Some(inside) = inside {
+        // `open_resolved` picks the workspace for all of them. The other paths can be folders,
+        // which only the worker can find out, because that reads the disk.
+        if let (true, Some(inside)) = (other.is_empty(), inside) {
             for relative in inside {
                 self.open_relative(relative, None);
-            }
-            if !notes.is_empty() {
-                self.status = notes.join(" · ");
             }
             self.redraw();
             return;
@@ -1112,16 +1281,22 @@ impl App {
         let current = self.root.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let resolved = markdown
-                .iter()
-                .map(|path| platform::workspace_file(path, current.as_deref()))
-                .collect();
-            let _ = proxy.send_event(UserEvent::OpenResolved(resolved, notes));
+            let resolved = resolve_paths(&markdown, &other, current.as_deref());
+            let _ = proxy.send_event(UserEvent::OpenResolved(resolved));
         });
     }
-    /// Opens the files that `open_paths` resolved. Files from different folders share one
-    /// workspace (see `files_workspace`); the others open in tabs outside the workspace.
-    fn open_resolved(&mut self, resolved: Vec<Option<(PathBuf, PathBuf)>>, mut notes: Vec<String>) {
+    /// Opens what `open_paths` resolved. A folder becomes the workspace, like with Open folder.
+    /// Files from different folders share one workspace (see `files_workspace`); the others
+    /// open in tabs outside the workspace.
+    fn open_resolved(&mut self, resolved: Resolved) {
+        let Resolved { files: resolved, folder, mut notes } = resolved;
+        if let Some(folder) = folder {
+            self.status = notes.join(" · ");
+            // This asks first when there are unsaved edits.
+            self.switch_workspace(folder);
+            self.redraw();
+            return;
+        }
         match resolved.iter().filter(|file| file.is_none()).count() {
             0 => {}
             1 if resolved.len() == 1 => notes.push("Cannot open this file".into()),
@@ -1163,10 +1338,15 @@ impl App {
     /// Opens file `path` of folder `root` in a tab outside the workspace, or shows its tab
     /// when it is already open.
     fn open_outside(&mut self, root: PathBuf, path: PathBuf) {
+        // A tab from an older session can hold its root with a \\?\ prefix.
+        let plain = platform::plain_path(&root);
         let open = self
             .tabs
             .iter()
-            .find(|(_, tab)| tab.root.as_ref() == Some(&root) && tab.path.as_ref() == Some(&path))
+            .find(|(_, tab)| {
+                tab.path.as_ref() == Some(&path)
+                    && tab.root.as_deref().is_some_and(|tab_root| platform::plain_path(tab_root) == plain)
+            })
             .map(|(&id, _)| id);
         match open {
             Some(id) => self.activate_tab(id),
@@ -1262,6 +1442,8 @@ impl App {
             }
             tab.edited = None;
             self.save_dialog = Some(id);
+            // `save_next_untitled` sets it for the dialogs of a waiting Close, Quit or Change workspace.
+            self.flow_dialog = false;
             self.choose(Choose::Save(id));
             return;
         }
@@ -1674,13 +1856,17 @@ impl App {
         let generation = self.generation;
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let result = match &operation {
-                FileOp::Create(path) => storage.create(path, false),
-                FileOp::CreateFolder(path) => storage.create(path, true),
-                FileOp::Rename(from, to) => storage.rename(from, to),
-                FileOp::Delete(path) => storage.trash(path),
-            }
-            .map_err(|e| e.to_string());
+            // The event must come also after a panic: saves and a quit wait for it.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match &operation {
+                    FileOp::Create(path) => storage.create(path, false),
+                    FileOp::CreateFolder(path) => storage.create(path, true),
+                    FileOp::Rename(from, to) => storage.rename(from, to),
+                    FileOp::Delete(path) => storage.trash(path),
+                }
+                .map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err("The file operation stopped because of an error.".into()));
             let _ = proxy.send_event(UserEvent::Operation(generation, operation, result));
         });
     }
@@ -1955,7 +2141,7 @@ impl App {
             self.overlay = None;
             match kind {
                 Kind::Close(id) => self.close_tab(id, true),
-                Kind::Quit => self.persist_session(true),
+                Kind::Quit => self.quit(),
                 Kind::ChangeWorkspace(root) => {
                     self.clear_tabs();
                     self.set_workspace(root);
@@ -1994,6 +2180,53 @@ impl App {
         }
         self.redraw();
     }
+    /// After a Save as dialog that did not save. A Cancel of the dialog of a waiting Close,
+    /// Quit or Change workspace stops that action, and its question stays open. After a Save
+    /// as that the user opened, the waiting action continues with its next dialog.
+    fn dialog_not_saved(&mut self, flow: bool) {
+        if flow {
+            self.after_save = None;
+        } else {
+            self.save_next_untitled();
+        }
+    }
+    /// True while a rename, delete or save runs, or a save waits for one. Quit waits for them,
+    /// because the process can end before the file operation is done.
+    fn file_work_running(&self) -> bool {
+        !self.running.is_empty() || !self.waiting_saves.is_empty() || self.tabs.values().any(|t| t.saving)
+    }
+    /// Closes the app after the unsaved edits were saved or discarded: writes the session and
+    /// exits. While file operations run, it waits for them (see `continue_quit`).
+    fn quit(&mut self) {
+        if !self.file_work_running() {
+            self.quit_waiting = None;
+            self.persist_session(true);
+            return;
+        }
+        let revisions = self.tabs.iter().map(|(&id, tab)| (id, tab.document.revision)).collect();
+        self.quit_waiting = Some(revisions);
+        self.status = "Closing when the rename, delete or save is done. Quit again to close now.".into();
+        self.redraw();
+    }
+    /// Continues a quit that waits, once no file operation runs. Edits made while it waited
+    /// were not saved or discarded, so then the app asks about them again.
+    fn continue_quit(&mut self) {
+        if self.quit_waiting.is_none() || self.file_work_running() {
+            return;
+        }
+        let revisions = self.quit_waiting.take().unwrap_or_default();
+        if self.edited_since_quit(&revisions) {
+            self.status = "A document changed while closing waited.".into();
+            self.show(Kind::Quit);
+        } else {
+            self.persist_session(true);
+        }
+    }
+    /// True when a tab has unsaved edits that are newer than `revisions` (see `quit_waiting`).
+    fn edited_since_quit(&self, revisions: &BTreeMap<u64, u64>) -> bool {
+        let tabs = self.tabs.iter().map(|(&id, tab)| (id, tab.document.revision, tab.document.dirty()));
+        edited_since(revisions, tabs)
+    }
     /// While Close, Quit or Change workspace waits for saves: opens the Save as dialog for the
     /// next untitled tab with edits, unless a Save as dialog is open already.
     fn save_next_untitled(&mut self) {
@@ -2010,7 +2243,11 @@ impl App {
             .find(|(_, t)| t.path.is_none() && !t.saving && t.document.dirty())
             .map(|(&id, _)| id);
         if let Some(id) = next {
+            // Show the tab, so that the user sees which text the dialog saves.
+            self.activate_tab(id);
             self.save(id, false);
+            // Only a Cancel of this dialog stops the waiting action.
+            self.flow_dialog = self.save_dialog == Some(id);
         }
     }
     fn goto_line(&mut self, query: &str) {
@@ -2722,10 +2959,15 @@ impl App {
                 }
             }
             Command::Quit => {
-                if self.tabs.values().any(|t| t.document.dirty()) {
+                // Quit again while a quit waits: close now, so that an operation that hangs
+                // cannot keep the app open. Newer edits are asked about first.
+                let again = self.quit_waiting.take().is_some_and(|r| !self.edited_since_quit(&r));
+                if again {
+                    self.persist_session(true);
+                } else if self.tabs.values().any(|t| t.document.dirty()) {
                     self.show(Kind::Quit);
                 } else {
-                    self.persist_session(true);
+                    self.quit();
                 }
             }
         }
@@ -3079,6 +3321,12 @@ impl App {
                     let mut tab = Tab::new(id);
                     tab.path = Some(saved.path.clone());
                     tab.root = saved.root.or_else(|| self.root.clone());
+                    // Older sessions can hold the workspace root with a \\?\ prefix. The same
+                    // folder must give the same root, so that the tab uses the workspace storage.
+                    let plain = |root: &Option<PathBuf>| root.as_deref().map(platform::plain_path);
+                    if tab.root != self.root && plain(&tab.root) == plain(&self.root) {
+                        tab.root = self.root.clone();
+                    }
                     tab.storage = if tab.root == self.root {
                         self.storage.clone()
                     } else {
@@ -3132,6 +3380,8 @@ impl App {
         }
     }
     fn autosave(&mut self, event_loop: &ActiveEventLoop) {
+        self.update_watch();
+        self.continue_quit();
         let now = Instant::now();
         let mut next = None;
         let mut save = Vec::new();
@@ -3883,20 +4133,21 @@ impl ApplicationHandler<UserEvent> for App {
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::OpenResolved(files, notes) => self.open_resolved(files, notes),
+            UserEvent::OpenResolved(resolved) => self.open_resolved(resolved),
             UserEvent::Chosen(Some(root), Choose::Folder) => self.switch_workspace(root),
             UserEvent::Chosen(Some(path), Choose::File) => self.open_paths(vec![path]),
             UserEvent::Chosen(Some(path), Choose::Save(id)) => {
                 self.save_dialog = None;
+                let flow = std::mem::take(&mut self.flow_dialog);
                 // The tab can close while the dialog is open.
                 let Some(tab) = self.tabs.get(&id) else {
-                    self.after_save = None;
+                    self.dialog_not_saved(flow);
                     return;
                 };
                 if tab.saving {
                     self.status =
                         "A save is in progress. Please retry Save as when it finishes.".into();
-                    self.after_save = None;
+                    self.dialog_not_saved(flow);
                     self.redraw();
                     return;
                 }
@@ -3936,14 +4187,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Chosen(None, Choose::Save(id)) => {
                 self.save_dialog = None;
+                let flow = std::mem::take(&mut self.flow_dialog);
                 if let Some(tab) = self.tabs.get_mut(&id).filter(|t| t.document.dirty()) {
                     tab.edited = Some(Instant::now());
                 }
-                // Cancel stops Close, Quit or Change workspace; their dialog stays open.
-                self.after_save = None;
-            }
-            UserEvent::Chosen(None, _) => {
-                self.after_save = None;
+                self.dialog_not_saved(flow);
             }
             UserEvent::Read(id, event) => {
                 if let Some(tab) = self.tabs.get_mut(&id) {
@@ -4077,8 +4325,10 @@ impl ApplicationHandler<UserEvent> for App {
                     tab.view.fonts_changed();
                 }
             }
-            UserEvent::Watched(generation, watcher) if generation == self.generation => {
-                self.watcher = Some(watcher)
+            UserEvent::Watched(version, watcher) if version == self.watch_version => {
+                // Stopping a watcher can wait for its thread.
+                let old = self.watcher.replace(watcher);
+                std::thread::spawn(move || drop(old));
             }
             UserEvent::Changed(generation, path) if generation == self.generation => {
                 // One save or one git checkout gives many events: collect them and refresh
