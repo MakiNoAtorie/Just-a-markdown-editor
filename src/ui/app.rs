@@ -209,6 +209,13 @@ pub struct App {
     clicks: (Instant, PhysicalPosition<f64>, u8),
     wheel: f32,
     session_due: Option<Instant>,
+    /// The first `Config` event was applied. Before it, a write would replace the files on disk
+    /// with defaults.
+    config_loaded: bool,
+    /// A session save at quit failed and was reported, so the next Quit closes the app anyway.
+    quit_anyway: bool,
+    /// Writes settings.toml and session.toml in order; it starts on the first write.
+    config_writer: Option<ConfigWriter>,
     system_light: bool,
     hover_since: Option<Instant>,
     recent: Vec<PathBuf>,
@@ -334,6 +341,9 @@ impl App {
             clicks: (Instant::now(), PhysicalPosition::new(0., 0.), 0),
             wheel: 0.,
             session_due: None,
+            config_loaded: false,
+            quit_anyway: false,
+            config_writer: None,
             system_light: false,
             hover_since: None,
             recent: Vec::new(),
@@ -839,7 +849,7 @@ impl App {
                 self.closed.push(SessionTab {
                     root: tab.root.clone(),
                     path: path.clone(),
-                    cursor: tab.document.cursor,
+                    cursor: tab.restore_cursor.unwrap_or(tab.document.cursor),
                     top: tab.view.top,
                 });
             }
@@ -1187,18 +1197,17 @@ impl App {
         }
     }
     fn save_settings(&mut self) {
-        if self.settings_error {
+        if !self.config_loaded {
+            // The Config event replaces these settings with the ones from disk.
+            self.status = "Settings are still loading, so this change is not saved".into();
+        } else if self.settings_error {
             self.status = "settings.toml has an error, so this change is not saved".into();
         } else {
-            let storage = self.config_storage.clone();
-            let text = Rope::from_str(&self.settings.serialize());
-            let proxy = self.proxy.clone();
-            std::thread::spawn(move || {
-                if let Err(error) = storage.write(Path::new("settings.toml"), &text) {
-                    let _ = proxy
-                        .send_event(UserEvent::Error(format!("Cannot save settings: {error}")));
-                }
-            });
+            let text = self.settings.serialize();
+            if self.config_writer().settings(text).is_err() {
+                self.config_writer = None;
+                self.status = "Cannot save settings: the writer stopped. Please try again.".into();
+            }
         }
         self.invalidate_text();
         self.apply_window_theme();
@@ -2377,7 +2386,8 @@ impl App {
                     tabs.push(SessionTab {
                         root: tab.root.clone().filter(|root| Some(root) != self.root.as_ref()),
                         path,
-                        cursor: tab.document.cursor,
+                        // A tab that is still loading has its real cursor in `restore_cursor`.
+                        cursor: tab.restore_cursor.unwrap_or(tab.document.cursor),
                         top: tab.view.top,
                     });
                 }
@@ -2396,24 +2406,44 @@ impl App {
             },
         }
     }
-    fn window_state(&self) -> Option<WindowState> {
+    /// The window geometry to save. It also becomes the last known geometry.
+    fn window_state(&mut self) -> Option<WindowState> {
         let window = self.window.as_ref()?;
+        // A fullscreen or minimized window has no useful geometry: keep the last known one.
         if window.fullscreen().is_some() || window.is_minimized().unwrap_or(false) {
             return self.saved_window;
         }
+        if window.is_maximized() {
+            // Keep the normal size and position, so that a restored window can be un-maximized.
+            if let Some(state) = &mut self.saved_window {
+                state.maximized = true;
+                return Some(*state);
+            }
+        }
         let (position, size) = (window.outer_position().ok()?, window.inner_size());
-        Some(WindowState {
+        let state = WindowState {
             x: position.x,
             y: position.y,
             width: size.width,
             height: size.height,
             maximized: window.is_maximized(),
-        })
+        };
+        self.saved_window = Some(state);
+        Some(state)
     }
+    /// Writes session.toml. With `close`, the app exits when the write is done.
     fn persist_session(&mut self, close: bool) {
         if self.session_closing {
             return;
         }
+        if !self.config_loaded {
+            // The saved session is not read yet, so a write would replace it with an empty one.
+            if close {
+                let _ = self.proxy.send_event(UserEvent::SessionSaved(true, Ok(())));
+            }
+            return;
+        }
+        let window = self.window_state();
         let session = Session {
             workspace: self.root.clone(),
             split: Some(self.session_split(&self.split)),
@@ -2422,24 +2452,26 @@ impl App {
             show_tree: self.show_tree,
             show_outline: self.show_outline,
             recent: self.recent.clone(),
-            window: self.window_state(),
+            window,
         };
-        let text = match toml::to_string_pretty(&session) {
-            Ok(text) => text,
-            Err(error) => {
-                self.status = error.to_string();
-                return;
-            }
-        };
-        let storage = self.config_storage.clone();
-        let proxy = self.proxy.clone();
         self.session_closing = close;
-        std::thread::spawn(move || {
-            let result = storage
-                .write(Path::new("session.toml"), &Rope::from_str(&text))
-                .map_err(|e| e.to_string());
-            let _ = proxy.send_event(UserEvent::SessionSaved(close, result));
-        });
+        if self.config_writer().session(session, close).is_err() {
+            self.config_writer = None;
+            // Report through the normal path, so that a quit can still close the app.
+            let error = "Cannot save session: the writer stopped".to_string();
+            let _ = self.proxy.send_event(UserEvent::SessionSaved(close, Err(error)));
+        }
+    }
+    /// The thread that writes settings.toml and session.toml. It starts on first use, so that
+    /// it uses the current `config_storage`.
+    fn config_writer(&mut self) -> &mut ConfigWriter {
+        let (storage, proxy) = (&self.config_storage, &self.proxy);
+        self.config_writer.get_or_insert_with(|| {
+            let proxy = proxy.clone();
+            ConfigWriter::start(storage.clone(), move |event| {
+                let _ = proxy.send_event(event);
+            })
+        })
     }
     fn restore_split(&mut self, split: SessionSplit) -> Split {
         match split {
@@ -2800,9 +2832,10 @@ impl App {
                         }
                         Err(error) => Err(error.to_string()),
                     };
-                    let session = storage.read_complete(Path::new("session.toml"))
-                        .ok()
-                        .and_then(|text| toml::from_str::<Session>(&text.to_string()).ok());
+                    let session = read_session(&storage).unwrap_or_else(|problem| {
+                        let _ = proxy.send_event(UserEvent::Error(problem));
+                        None
+                    });
                     let (settings, error) = match settings {
                         Ok(settings) => (settings, None),
                         Err(error) => (Settings::default(), Some(error)),
@@ -3499,6 +3532,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Config(settings, session, error) => {
                 {
+                    self.config_loaded = true;
                     if let Some(error) = error {
                         self.status = format!("Settings error: {error}");
                         self.settings_error = true;
@@ -3597,12 +3631,14 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::SessionSaved(closing, result) => match result {
                 Ok(()) if closing => event_loop.exit(),
                 Ok(()) => {}
-                Err(error) => {
-                    if closing {
-                        self.session_closing = false;
-                    }
-                    self.status = format!("Cannot save session: {error}");
+                // The documents are saved or discarded, and the user saw the error once.
+                Err(_) if closing && self.quit_anyway => event_loop.exit(),
+                Err(error) if closing => {
+                    self.session_closing = false;
+                    self.quit_anyway = true;
+                    self.status = format!("{error}. Quit again to close anyway.");
                 }
+                Err(error) => self.status = error,
             },
             UserEvent::Error(error) => self.status = error,
             UserEvent::Replaced(id, epoch, revision, text) => {
@@ -3622,13 +3658,39 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ConfigChanged => {
                 let storage = self.config_storage.clone();
                 let proxy = self.proxy.clone();
+                let current = self.settings.clone();
+                let written = self.config_writer().settings_done.clone();
                 std::thread::spawn(move || {
-                    let result = storage.read_complete(Path::new("settings.toml"))
-                        .map_err(|e| e.to_string())
-                        .and_then(|text| Settings::parse(&text.to_string()));
+                    let done = || written.load(Ordering::Acquire);
+                    let before = done();
+                    let mut removed = false;
+                    let result = match storage.read_complete(Path::new("settings.toml")) {
+                        Ok(text) => Settings::parse(&text.to_string()),
+                        // Keep the current settings. The next change writes the file again.
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            removed = true;
+                            Ok(current)
+                        }
+                        Err(error) => Err(error.to_string()),
+                    };
+                    // The app wrote the file during this read, so the text can be old.
+                    // That write causes its own change event.
+                    if done() != before {
+                        return;
+                    }
+                    if removed {
+                        let _ = proxy.send_event(UserEvent::Error(
+                            "settings.toml was removed. The next settings change creates it again."
+                                .into(),
+                        ));
+                    }
                     let _ = proxy.send_event(UserEvent::SettingsUpdated(result));
                 });
             }
+            // A settings write is still waiting, so the file is about to change again and this
+            // text is older than the settings in memory.
+            UserEvent::SettingsUpdated(_)
+                if self.config_writer.as_ref().is_some_and(ConfigWriter::settings_pending) => {}
             UserEvent::SettingsUpdated(result) => match result {
                 Ok(settings) => {
                     self.settings_error = false;
@@ -3783,6 +3845,199 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// A write for the config writer thread.
+enum ConfigJob {
+    /// The settings.toml text, and its number in `ConfigWriter::settings_sent`.
+    Settings(u64, String),
+    /// The session to write, and whether the app quits after the write.
+    Session(Box<Session>, bool),
+}
+/// Writes settings.toml and session.toml on one thread, in the order of the changes.
+/// One thread per write could finish out of order and leave an older text on disk.
+struct ConfigWriter {
+    jobs: mpsc::Sender<ConfigJob>,
+    /// Settings writes sent to the thread.
+    settings_sent: u64,
+    /// The number of the last settings write that the thread finished.
+    settings_done: Arc<AtomicU64>,
+    /// Session writes sent to the thread. Each one sends one `SessionSaved` event.
+    sessions_sent: u64,
+}
+impl ConfigWriter {
+    fn start(storage: Arc<LocalStorage>, notify: impl Fn(UserEvent) + Send + 'static) -> Self {
+        let (jobs, receiver) = mpsc::channel();
+        let settings_done = Arc::new(AtomicU64::new(0));
+        let done = settings_done.clone();
+        std::thread::spawn(move || {
+            // The error of the last settings write. The quit result includes it, because that
+            // change is not on disk.
+            let mut settings_error: Option<String> = None;
+            for job in receiver {
+                match job {
+                    ConfigJob::Settings(number, text) => {
+                        let result =
+                            storage.write(Path::new("settings.toml"), &Rope::from_str(&text));
+                        done.store(number, Ordering::Release);
+                        settings_error = result.err().map(|e| format!("Cannot save settings: {e}"));
+                        if let Some(error) = &settings_error {
+                            notify(UserEvent::Error(error.clone()));
+                        }
+                    }
+                    ConfigJob::Session(session, close) => {
+                        let result = toml::to_string_pretty(&session)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| {
+                                storage
+                                    .write(Path::new("session.toml"), &Rope::from_str(&text))
+                                    .map_err(|e| e.to_string())
+                            })
+                            .map_err(|e| format!("Cannot save session: {e}"));
+                        let result = match &settings_error {
+                            Some(error) if close => result.and(Err(error.clone())),
+                            _ => result,
+                        };
+                        notify(UserEvent::SessionSaved(close, result));
+                    }
+                }
+            }
+        });
+        Self {
+            jobs,
+            settings_sent: 0,
+            settings_done,
+            sessions_sent: 0,
+        }
+    }
+    /// Queues a settings.toml write. An error means that the thread stopped.
+    fn settings(&mut self, text: String) -> Result<(), ()> {
+        self.settings_sent += 1;
+        let job = ConfigJob::Settings(self.settings_sent, text);
+        self.jobs.send(job).map_err(drop)
+    }
+    /// Queues a session.toml write. An error means that the thread stopped.
+    fn session(&mut self, session: Session, close: bool) -> Result<(), ()> {
+        self.sessions_sent += 1;
+        self.jobs.send(ConfigJob::Session(Box::new(session), close)).map_err(drop)
+    }
+    /// A settings write is queued or running.
+    fn settings_pending(&self) -> bool {
+        self.settings_done.load(Ordering::Acquire) < self.settings_sent
+    }
+}
+/// Reads session.toml. A file that does not parse is copied to session.toml.bad first, because
+/// the next session save replaces it. The error is a message for the status bar.
+fn read_session(storage: &LocalStorage) -> Result<Option<Session>, String> {
+    let text = match storage.read_complete(Path::new("session.toml")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Cannot read session.toml, so the last session is not restored: {error}"
+            ));
+        }
+    };
+    match toml::from_str::<Session>(&text.to_string()) {
+        Ok(session) => Ok(Some(session)),
+        Err(error) => Err(match storage.write(Path::new("session.toml.bad"), &text) {
+            Ok(()) => "session.toml has an error, so the last session is not restored. \
+                       A copy is in session.toml.bad."
+                .into(),
+            Err(_) => format!(
+                "session.toml has an error, so the last session is not restored: {}",
+                error.message()
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    /// Starts a writer in `folder` and returns it with the receiver of its events.
+    fn writer(folder: &Path) -> (ConfigWriter, mpsc::Receiver<UserEvent>) {
+        let (sender, events) = mpsc::channel();
+        let storage = Arc::new(LocalStorage::new(folder.to_path_buf()));
+        let writer = ConfigWriter::start(storage, move |event| {
+            let _ = sender.send(event);
+        });
+        (writer, events)
+    }
+    /// Waits for the next `SessionSaved` event and returns (close, result).
+    fn session_saved(events: &mpsc::Receiver<UserEvent>) -> (bool, Result<(), String>) {
+        loop {
+            match events.recv_timeout(Duration::from_secs(10)).expect("writer stopped") {
+                UserEvent::SessionSaved(close, result) => return (close, result),
+                UserEvent::Error(_) => {}
+                _ => panic!("unexpected event"),
+            }
+        }
+    }
+    #[test]
+    fn rapid_writes_finish_in_order_and_the_newest_text_stays() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut writer, events) = writer(folder.path());
+        for size in 1..=40 {
+            let mut settings = Settings::default();
+            settings.font_size = size as f32;
+            writer.settings(settings.serialize()).unwrap();
+            let session = Session { tree_width: size as f32, ..Session::default() };
+            writer.session(session, false).unwrap();
+        }
+        writer.session(Session { tree_width: 99., ..Session::default() }, true).unwrap();
+        for _ in 0..40 {
+            assert_eq!(session_saved(&events), (false, Ok(())));
+        }
+        assert_eq!(session_saved(&events), (true, Ok(())));
+        // The quit result comes after all settings writes that were sent before it.
+        assert!(!writer.settings_pending());
+        let text = std::fs::read_to_string(folder.path().join("settings.toml")).unwrap();
+        assert_eq!(Settings::parse(&text).unwrap().font_size, 40.);
+        let session = read_session(&LocalStorage::new(folder.path().to_path_buf()));
+        assert_eq!(session.unwrap().unwrap().tree_width, 99.);
+    }
+    #[test]
+    fn a_failed_settings_write_is_reported_at_quit() {
+        let folder = tempfile::tempdir().unwrap();
+        // A folder with the name of the file makes the settings write fail.
+        std::fs::create_dir(folder.path().join("settings.toml")).unwrap();
+        let (mut writer, events) = writer(folder.path());
+        writer.settings(Settings::default().serialize()).unwrap();
+        writer.session(Session::default(), false).unwrap();
+        assert_eq!(session_saved(&events), (false, Ok(())));
+        writer.session(Session::default(), true).unwrap();
+        let (close, result) = session_saved(&events);
+        assert!(close);
+        assert!(result.unwrap_err().starts_with("Cannot save settings"));
+        assert!(!writer.settings_pending());
+    }
+    #[test]
+    fn a_failed_session_write_is_reported() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir(folder.path().join("session.toml")).unwrap();
+        let (mut writer, events) = writer(folder.path());
+        writer.session(Session::default(), true).unwrap();
+        let (close, result) = session_saved(&events);
+        assert!(close);
+        assert!(result.unwrap_err().starts_with("Cannot save session"));
+    }
+    #[test]
+    fn a_bad_session_file_is_kept_and_reported() {
+        let folder = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(folder.path().to_path_buf());
+        assert!(read_session(&storage).unwrap().is_none());
+        let bad = "workspace = 5\n";
+        std::fs::write(folder.path().join("session.toml"), bad).unwrap();
+        let Err(problem) = read_session(&storage) else {
+            panic!("a bad session.toml must be reported");
+        };
+        assert!(problem.contains("session.toml.bad"), "{problem}");
+        let kept = std::fs::read_to_string(folder.path().join("session.toml.bad")).unwrap();
+        assert_eq!(kept, bad);
+        std::fs::write(folder.path().join("session.toml"), "show_tree = true\n").unwrap();
+        assert!(read_session(&storage).unwrap().unwrap().show_tree);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -3793,20 +4048,24 @@ mod tests {
         phase: u8,
         first: u64,
         second: u64,
-        session_saved: bool,
+        /// `SessionSaved` events seen, and the count that phase 7 waits for.
+        sessions_saved: u64,
+        wait_for_sessions: u64,
         started: Instant,
     }
     impl ApplicationHandler<UserEvent> for Smoke {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             self.app.resumed(event_loop);
             self.app.first_frame = true; // Use isolated fixtures, never the user's settings or session.
+            self.app.config_loaded = true;
             self.app
                 .set_workspace(self.folder.path().canonicalize().unwrap());
             self.first = self.app.open_relative("first.md".into(), 0).unwrap();
         }
         fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-            if matches!(&event, UserEvent::SessionSaved(_, Ok(()))) {
-                self.session_saved = true;
+            if let UserEvent::SessionSaved(_, result) = &event {
+                assert_eq!(result, &Ok(()));
+                self.sessions_saved += 1;
             }
             self.app.user_event(event_loop, event);
         }
@@ -4041,9 +4300,11 @@ mod tests {
                     // Later phases expect the cursor where the earlier phases left it.
                     self.app.tabs.get_mut(&self.first).unwrap().document.select(5, false);
                     self.app.persist_session(false);
+                    // Writes finish in order, so the save above is the last one to report.
+                    self.wait_for_sessions = self.app.config_writer.as_ref().unwrap().sessions_sent;
                     self.phase = 7;
                 }
-                7 if self.session_saved => {
+                7 if self.sessions_saved >= self.wait_for_sessions => {
                     let text = self.app.config_storage.read_complete(Path::new("session.toml"))
                         .unwrap();
                     let session: Session = toml::from_str(&text.to_string()).unwrap();
@@ -4051,6 +4312,13 @@ mod tests {
                     let split = session.split.unwrap();
                     self.app.split = self.app.restore_split(split);
                     self.app.active_pane = self.app.split.first_pane();
+                    // While the tabs load, a session save keeps the restored cursor.
+                    let SessionSplit::Pane { tabs, .. } = self.app.session_split(&self.app.split)
+                    else {
+                        panic!("the restored session has one pane");
+                    };
+                    let first = tabs.iter().find(|t| t.path == Path::new("first.md")).unwrap();
+                    assert_eq!(first.cursor, 5);
                     self.phase = 8;
                 }
                 8 if self
@@ -4122,7 +4390,8 @@ mod tests {
             phase: 0,
             first: 0,
             second: 0,
-            session_saved: false,
+            sessions_saved: 0,
+            wait_for_sessions: 0,
             started: Instant::now(),
         };
         event_loop.run_app(&mut smoke).unwrap();
