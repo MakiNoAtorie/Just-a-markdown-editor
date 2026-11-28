@@ -48,6 +48,10 @@ impl CpuRenderer {
     pub fn set_clip(&mut self, clip: Option<Rect>) {
         self.clip = clip;
     }
+    /// The rect that limits drawing now, if any.
+    pub fn clip(&self) -> Option<Rect> {
+        self.clip
+    }
     fn clipped(&self, rect: Rect) -> Rect {
         match self.clip {
             Some(clip) => rect.intersect(clip),

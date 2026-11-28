@@ -130,6 +130,51 @@ fn preedit_box(x: i32, y: i32, width: u32, height: u32, window: Rect) -> Rect {
     }
 }
 
+/// The split a tab dropped at (`x`, `y`) in the pane `rect` makes: (stacked vertically, new pane
+/// first). `header` is the height of the tab strip and `chrome` the height of the tab strip with
+/// the toolbar, both 0 when hidden. `edge` is the width of the side zones.
+fn zone_at(rect: Rect, header: u32, chrome: u32, edge: f64, x: f64, y: f64) -> Option<(bool, bool)> {
+    let (left, top) = (rect.x as f64, rect.y as f64);
+    let (width, height) = (rect.width as f64, rect.height as f64);
+    // A small pane keeps a middle part that is not a drop zone.
+    let (edge_x, edge_y) = (edge.min(width / 3.), edge.min(height / 3.));
+    let below_tabs = top + header as f64;
+    let below_toolbar = top + chrome as f64;
+    if y < below_tabs {
+        None
+    } else if x > left + width - edge_x {
+        Some((false, false))
+    } else if x < left + edge_x {
+        Some((false, true))
+    } else if y > top + height - edge_y {
+        Some((true, false))
+    } else if y > below_toolbar && y < below_toolbar + edge_y {
+        Some((true, true))
+    } else {
+        None
+    }
+}
+
+/// Keeps an IME caret rect inside the `visible` part of the window. A caret that a clip hides
+/// (for example a field scrolled out of a dialog body) moves to the nearest visible edge, so
+/// the candidate window stays next to the field and not at a hidden spot.
+fn visible_caret(caret: Rect, visible: Option<Rect>) -> Rect {
+    let Some(visible) = visible else {
+        return caret;
+    };
+    if visible.width == 0 || visible.height == 0 {
+        return caret;
+    }
+    let height = caret.height.min(visible.height);
+    let width = caret.width.min(visible.width);
+    Rect {
+        x: caret.x.min(visible.x + (visible.width - width) as i32).max(visible.x),
+        y: caret.y.min(visible.y + (visible.height - height) as i32).max(visible.y),
+        width,
+        height,
+    }
+}
+
 /// Where the IME candidate window goes: at the focused field while an overlay takes the
 /// keys, otherwise at the editor caret. None keeps the last position.
 fn ime_target(overlay_focused: bool, field: Option<Rect>, editor: Option<Rect>) -> Option<Rect> {
@@ -709,6 +754,72 @@ impl App {
         // At the smallest window, two panes above each other still fit this height.
         MinSize { width: self.su(160.), height: self.su(116.) }
     }
+    /// Whether the docked find bar shows in a pane, and if so whether it has the replace line.
+    fn docked_find(&self, pane_id: u64, pane: &Pane) -> Option<bool> {
+        self.overlay
+            .as_ref()
+            .filter(|o| o.docked() && pane_id == self.active_pane && pane.tab().is_some())
+            .map(|o| o.kind == Kind::Replace)
+    }
+    /// The parts above the text that a pane in `rect` really shows. Painting and drag and
+    /// drop use this, so both agree when a short pane drops the tab strip or the toolbar.
+    fn pane_chrome(&self, pane_id: u64, pane: &Pane, rect: Rect, focus: bool) -> Chrome {
+        let external = pane
+            .tab()
+            .and_then(|id| self.tabs.get(&id))
+            .is_some_and(|t| t.external.is_some());
+        let chrome = Chrome {
+            header: if focus { 0 } else { self.su(36.) },
+            toolbar: if focus { 0 } else { self.su(38.) },
+            banner: if focus || !external { 0 } else { self.su(38.) },
+            find: match self.docked_find(pane_id, pane) {
+                Some(true) => self.su(92.),
+                Some(false) => self.su(50.),
+                None => 0,
+            },
+        };
+        let text_room = (self.settings.font_size * self.scale * 1.65).ceil() as u32;
+        chrome.fit(rect.height, text_room)
+    }
+    /// Heights of the tab strip and of the tab strip with the toolbar, as the pane in `rect`
+    /// shows them now. Both are 0 for a hidden part (short pane or focus mode).
+    pub(super) fn drop_chrome(&self, pane_id: u64, rect: Rect) -> (u32, u32) {
+        let Some(pane) = self.split.pane(pane_id) else {
+            return (0, 0);
+        };
+        let focus = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
+        let chrome = self.pane_chrome(pane_id, pane, rect, focus);
+        (chrome.header, chrome.header + chrome.toolbar)
+    }
+    /// Where dropping a dragged tab over `rect` would split: (stacked vertically, new pane first).
+    /// The zones follow the chrome the pane shows, and the edge width follows the HiDPI scale.
+    pub(super) fn drop_zone(&self, pane_id: u64, rect: Rect, x: f64, y: f64) -> Option<(bool, bool)> {
+        let (header, chrome) = self.drop_chrome(pane_id, rect);
+        zone_at(rect, header, chrome, self.s(65.) as f64, x, y)
+    }
+    /// Slot a dragged tab would take: the gap between tabs nearest to `x`. None when `y` is
+    /// not in the tab strip, also when the pane hides its strip.
+    pub(super) fn tab_drop_index(&self, pane: &Pane, rect: Rect, x: f64, y: f64) -> Option<usize> {
+        let (header, _) = self.drop_chrome(pane.id, rect);
+        if header == 0 || y < rect.y as f64 || y >= (rect.y + header as i32) as f64 {
+            return None;
+        }
+        let (first, _, width) = self.tab_geometry(pane, rect);
+        let slot = ((x - rect.x as f64).max(0.) / width.max(1) as f64 + 0.5) as usize;
+        Some((first + slot).min(pane.tabs.len()))
+    }
+    /// The bar that shows the pane a dropped tab would make: `rect` is the pane, the zone
+    /// comes from `drop_zone`.
+    pub(super) fn drop_strip(&self, pane_id: u64, rect: Rect, zone: (bool, bool)) -> Rect {
+        let thick = self.su(6.).min(rect.width).min(rect.height);
+        let (_, chrome) = self.drop_chrome(pane_id, rect);
+        match zone {
+            (false, false) => Rect { x: rect.x + (rect.width - thick) as i32, width: thick, ..rect },
+            (false, true) => Rect { width: thick, ..rect },
+            (true, false) => Rect { y: rect.y + (rect.height - thick) as i32, height: thick, ..rect },
+            (true, true) => Rect { y: rect.y + chrome as i32, height: thick, ..rect },
+        }
+    }
     /// Paints a pane. Nothing is drawn or clickable outside `rect`, also when the pane is too
     /// small for its chrome.
     pub(super) fn paint_pane(&mut self, pane_id: u64, rect: Rect, focus: bool, p: Palette) {
@@ -727,23 +838,9 @@ impl App {
             .and_then(|id| self.tabs.get(&id))
             .filter(|t| t.external.is_some())
             .map(|t| t.name());
-        let find = self
-            .overlay
-            .as_ref()
-            .filter(|o| o.docked() && pane_id == self.active_pane && pane.tab().is_some())
-            .map(|o| o.kind == Kind::Replace);
-        let chrome = Chrome {
-            header: if focus { 0 } else { self.su(36.) },
-            toolbar: if focus { 0 } else { self.su(38.) },
-            banner: if focus || external.is_none() { 0 } else { self.su(38.) },
-            find: match find {
-                Some(true) => self.su(92.),
-                Some(false) => self.su(50.),
-                None => 0,
-            },
-        };
+        let find = self.docked_find(pane_id, &pane);
         let text_room = (self.settings.font_size * self.scale * 1.65).ceil() as u32;
-        let Chrome { header, toolbar, banner, find: find_height } = chrome.fit(rect.height, text_room);
+        let Chrome { header, toolbar, banner, find: find_height } = self.pane_chrome(pane_id, &pane, rect, focus);
         // A line under the toolbar when the tab strip or the toolbar shows.
         let line = u32::from(!focus && header + toolbar > 0);
         if !focus && header > 0 {
@@ -933,22 +1030,28 @@ impl App {
             return;
         };
         let (x, y) = (self.mouse.x as i32, self.mouse.y as i32);
-        // Insertion marker inside the tab strip under the pointer.
-        let strip = self.pane_rects.iter().find(|(_, r)| {
-            contains(*r, self.mouse.x, self.mouse.y) && self.mouse.y < (r.y + self.s(38.)) as f64
-        });
-        if let Some((pane_id, rect)) = strip.copied() {
+        // Insertion marker inside the tab strip under the pointer. A pane that hides its
+        // tab strip has no marker.
+        let strip = self
+            .pane_rects
+            .iter()
+            .find(|(_, r)| contains(*r, self.mouse.x, self.mouse.y))
+            .copied();
+        if let Some((pane_id, rect)) = strip {
+            let (header, _) = self.drop_chrome(pane_id, rect);
             if let Some(pane) = self.split.pane(pane_id) {
-                let (first, fit, width) = self.tab_geometry(pane, rect);
-                let index = self.tab_drop_index(pane, rect, self.mouse.x);
-                let slot = index.saturating_sub(first).min(fit);
-                let marker = Rect {
-                    x: rect.x + (slot as u32 * width) as i32 - self.s(1.),
-                    y: rect.y + self.s(4.),
-                    width: self.su(3.),
-                    height: self.su(28.),
-                };
-                self.renderer.fill_round(marker, self.su(1.), p.accent);
+                if let Some(index) = self.tab_drop_index(pane, rect, self.mouse.x, self.mouse.y) {
+                    let (first, fit, width) = self.tab_geometry(pane, rect);
+                    let slot = index.saturating_sub(first).min(fit);
+                    let inset = self.su(4.).min(header / 8);
+                    let marker = Rect {
+                        x: rect.x + (slot as u32 * width) as i32 - self.s(1.),
+                        y: rect.y + inset as i32,
+                        width: self.su(3.),
+                        height: header.saturating_sub(inset * 2),
+                    };
+                    self.renderer.fill_round(marker, self.su(1.), p.accent);
+                }
             }
         }
         let size = Rect {
@@ -1312,7 +1415,7 @@ impl App {
         let preedit = if focused { self.preedit.clone() } else { String::new() };
         if focused {
             // Until the text is measured below, the caret is at the start of the field.
-            self.ime_field = Some(Rect { x: inner.x, width: self.su(2.), ..rect });
+            self.ime_field = Some(visible_caret(Rect { x: inner.x, width: self.su(2.), ..rect }, self.renderer.clip()));
         }
         if text.is_empty() && preedit.is_empty() && !(focused && caret.is_some()) {
             if focused {
@@ -1359,7 +1462,7 @@ impl App {
                 }
                 let line = (size * 1.5).ceil() as u32;
                 let y = rect.y + (rect.height as i32 - line as i32) / 2;
-                self.ime_field = Some(Rect { x, y, width: self.su(2.), height: line });
+                self.ime_field = Some(visible_caret(Rect { x, y, width: self.su(2.), height: line }, self.renderer.clip()));
             }
         }
         self.hits.push((rect, Hit::Do(hit)));
@@ -2022,6 +2125,59 @@ mod tests {
         assert_eq!(ime_target(false, field, editor).map(|r| r.x), Some(50));
         // A dialog without a field keeps the IME where it was, not at the hidden editor caret.
         assert!(ime_target(true, None, editor).is_none());
+    }
+
+    #[test]
+    fn drop_zones_follow_the_pane_chrome() {
+        let pane = Rect { x: 100, y: 50, width: 400, height: 300 };
+        // Full chrome (36 + 38): the tab strip takes no drop, the split above starts below the toolbar.
+        assert_eq!(zone_at(pane, 36, 74, 65., 300., 60.), None);
+        assert_eq!(zone_at(pane, 36, 74, 65., 300., 130.), Some((true, true)));
+        assert_eq!(zone_at(pane, 36, 74, 65., 300., 90.), None);
+        assert_eq!(zone_at(pane, 36, 74, 65., 110., 200.), Some((false, true)));
+        assert_eq!(zone_at(pane, 36, 74, 65., 490., 200.), Some((false, false)));
+        assert_eq!(zone_at(pane, 36, 74, 65., 300., 340.), Some((true, false)));
+        // A short pane without tab strip and toolbar: the top of the text is a drop zone at once.
+        assert_eq!(zone_at(pane, 0, 0, 65., 300., 60.), Some((true, true)));
+        // HiDPI: wider edges.
+        assert_eq!(zone_at(pane, 72, 148, 130., 220., 200.), Some((false, true)));
+        assert_eq!(zone_at(pane, 36, 74, 65., 220., 200.), None);
+        // A tiny pane keeps its middle free.
+        let tiny = Rect { x: 0, y: 0, width: 90, height: 90 };
+        assert_eq!(zone_at(tiny, 0, 0, 130., 45., 45.), None);
+        assert_eq!(zone_at(tiny, 0, 0, 130., 5., 45.), Some((false, true)));
+    }
+    #[test]
+    fn a_short_pane_hides_the_tab_strip_for_drops() {
+        // Same values as `pane_chrome`: a 100 px pane cannot hold strip, toolbar and text.
+        let all = Chrome { header: 36, toolbar: 38, banner: 0, find: 0 };
+        let fitted = all.fit(100, 30);
+        assert_eq!((fitted.header, fitted.toolbar), (36, 0));
+        let fitted = all.fit(50, 30);
+        assert_eq!((fitted.header, fitted.toolbar), (0, 0));
+    }
+
+    #[test]
+    fn ime_caret_stays_in_the_visible_body() {
+        let body = Rect { x: 10, y: 100, width: 300, height: 200 };
+        let caret = |x, y| Rect { x, y, width: 2, height: 20 };
+        let at = |caret: Rect, visible| {
+            let r = visible_caret(caret, visible);
+            (r.x, r.y, r.width, r.height)
+        };
+        // Inside the body or without a clip: unchanged.
+        assert_eq!(at(caret(50, 150), Some(body)), (50, 150, 2, 20));
+        assert_eq!(at(caret(50, -400), None), (50, -400, 2, 20));
+        // Scrolled above or below the body: moves to the nearest visible edge.
+        assert_eq!(at(caret(50, 40), Some(body)), (50, 100, 2, 20));
+        assert_eq!(at(caret(50, 900), Some(body)), (50, 280, 2, 20));
+        // A caret left or right of the body is pulled in, a tiny body shrinks the caret.
+        assert_eq!(at(caret(900, 150), Some(body)).0, 308);
+        let tiny = Rect { x: 0, y: 0, width: 1, height: 5 };
+        assert_eq!(at(caret(30, 30), Some(tiny)), (0, 0, 1, 5));
+        // An empty clip hides everything: keep the caret.
+        let empty = Rect { x: 0, y: 0, width: 0, height: 0 };
+        assert_eq!(at(caret(5, 5), Some(empty)), (5, 5, 2, 20));
     }
 
     #[test]

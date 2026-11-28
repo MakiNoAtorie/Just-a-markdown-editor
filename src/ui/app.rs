@@ -1335,32 +1335,6 @@ impl App {
         self.title();
         self.redraw();
     }
-    /// Where dropping a dragged tab over `rect` would split: (stacked vertically, new pane first).
-    fn drop_zone(&self, rect: Rect, x: f64, y: f64) -> Option<(bool, bool)> {
-        let edge = self.s(65.) as f64;
-        let (left, top) = (rect.x as f64, rect.y as f64);
-        let below_tabs = top + self.s(36.) as f64;
-        let below_toolbar = top + self.s(74.) as f64;
-        if y < below_tabs {
-            None
-        } else if x > left + rect.width as f64 - edge {
-            Some((false, false))
-        } else if x < left + edge {
-            Some((false, true))
-        } else if y > top + rect.height as f64 - edge {
-            Some((true, false))
-        } else if y > below_toolbar && y < below_toolbar + edge {
-            Some((true, true))
-        } else {
-            None
-        }
-    }
-    /// Slot a dragged tab would take: the gap between tabs nearest to `x`.
-    fn tab_drop_index(&self, pane: &Pane, rect: Rect, x: f64) -> usize {
-        let (first, _, width) = self.tab_geometry(pane, rect);
-        let slot = ((x - rect.x as f64).max(0.) / width.max(1) as f64 + 0.5) as usize;
-        (first + slot).min(pane.tabs.len())
-    }
     fn split_pane_at(&mut self, down: bool, before: bool, move_tab: Option<(u64, u64)>) {
         let new_pane = self.id();
         let tab = if let Some((tab, source)) = move_tab {
@@ -3341,20 +3315,14 @@ impl App {
         if let Some(Drag::Tab(tab, _, origin)) = self.drag.clone() {
             if (self.mouse.x - origin.x).abs() + (self.mouse.y - origin.y).abs() > 8. {
                 self.paint_tab_ghost(tab, palette);
-                if let Some((_, rect)) = self
+                if let Some((pane, rect)) = self
                     .pane_rects
                     .iter()
                     .find(|(_, rect)| contains(*rect, self.mouse.x, self.mouse.y))
+                    .copied()
                 {
-                    if let Some((down, before)) = self.drop_zone(*rect, self.mouse.x, self.mouse.y) {
-                        let thick = self.su(6.);
-                        let top = rect.y + self.s(74.);
-                        let strip = match (down, before) {
-                            (false, false) => Rect { x: rect.x + rect.width as i32 - thick as i32, width: thick, ..*rect },
-                            (false, true) => Rect { x: rect.x, width: thick, ..*rect },
-                            (true, false) => Rect { y: rect.y + rect.height as i32 - thick as i32, height: thick, ..*rect },
-                            (true, true) => Rect { y: top, height: thick, ..*rect },
-                        };
+                    if let Some(zone) = self.drop_zone(pane, rect, self.mouse.x, self.mouse.y) {
+                        let strip = self.drop_strip(pane, rect, zone);
                         self.renderer.fill(strip, palette.accent);
                     }
                 }
@@ -3823,7 +3791,7 @@ impl App {
                 .find(|(_, rect)| contains(*rect, self.mouse.x, self.mouse.y))
                 .copied()
             {
-                if let Some((down, before)) = self.drop_zone(rect, self.mouse.x, self.mouse.y) {
+                if let Some((down, before)) = self.drop_zone(target, rect, self.mouse.x, self.mouse.y) {
                     if source == target
                         && self.split.pane(source).is_some_and(|p| p.tabs.len() == 1)
                     {
@@ -3831,11 +3799,12 @@ impl App {
                     }
                     self.active_pane = target;
                     self.split_pane_at(down, before, Some((tab, source)));
-                } else if self.mouse.y < rect.y as f64 + self.s(38.) as f64 {
-                    if let Some(pane) = self.split.pane(target) {
-                        let index = self.tab_drop_index(pane, rect, self.mouse.x);
-                        self.move_tab(tab, source, target, index);
-                    }
+                } else if let Some(index) = self
+                    .split
+                    .pane(target)
+                    .and_then(|pane| self.tab_drop_index(pane, rect, self.mouse.x, self.mouse.y))
+                {
+                    self.move_tab(tab, source, target, index);
                 }
             }
         }
