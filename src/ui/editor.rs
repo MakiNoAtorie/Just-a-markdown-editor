@@ -13,9 +13,16 @@ use cosmic_text::{
 use ropey::Rope;
 use std::collections::VecDeque;
 
+/// The most chars that one tile of a long line holds. A line this long or shorter is one tile.
 const CHUNK: usize = 512;
+/// Chars that end at a cut and decide where a long line is cut (see `chunk_end`).
+const CUT_WINDOW: usize = 8;
+/// Chars before the cut of the first tile, kept to find that cut again after an edit.
+const CUT_TAIL: usize = 16;
 pub struct Tile {
     pub start: usize,
+    /// The char index just after the tile.
+    end: usize,
     pub y: f32,
     pub height: f32,
     pub preview: Presentation,
@@ -81,6 +88,84 @@ fn after_space(text: &Rope, at: usize, floor: usize) -> usize {
         .find(|&i| matches!(text.char(i), ' ' | '\t'))
         .map_or(at, |i| i + 1)
 }
+/// FNV-1a hash of a few chars.
+fn window_hash(window: &[char]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &c in window {
+        hash = (hash ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+/// Where a tile that starts at `start` ends, in a line that ends at `line_end`.
+///
+/// A long line is cut after a space from CHUNK / 2 to CHUNK chars after `start`: the space
+/// whose CUT_WINDOW chars (the space and the chars before it) have the highest hash. The
+/// choice depends on the text near the cuts, not on the distance from the line start. After
+/// an insert or delete, the next tiles are cut at the same text as before, so they come from
+/// the cache and only the tiles near the edit are shaped again.
+fn chunk_end(text: &Rope, start: usize, line_end: usize) -> usize {
+    if line_end - start <= CHUNK {
+        return line_end;
+    }
+    // The window of the first possible cut reaches back over `start`, which is not a problem.
+    let from = start + CHUNK / 2 - CUT_WINDOW;
+    let chars: Vec<char> = text.slice(from..start + CHUNK).chars().collect();
+    // Each cut is given as the count of `chars` before it.
+    let cuts = CUT_WINDOW..=chars.len();
+    let score = |&k: &usize| window_hash(&chars[k - CUT_WINDOW..k]);
+    let cut = cuts
+        .clone()
+        .filter(|&k| matches!(chars[k - 1], ' ' | '\t'))
+        .max_by_key(score)
+        // No space, for example CJK text or a long URL: cut after any char.
+        .or_else(|| cuts.max_by_key(score))
+        .unwrap_or(chars.len());
+    from + cut
+}
+/// The chars just before `end`, but not before `start`.
+fn cut_tail(text: &Rope, start: usize, end: usize) -> String {
+    text.slice(end.saturating_sub(CUT_TAIL).max(start)..end).to_string()
+}
+/// The end of the first tile when `top` is in a long line, with what is needed to find it again.
+/// Scrolling and editing keep it, so the line is cut at the same places and the text below
+/// `top` does not move.
+#[derive(Clone, Default)]
+struct Cut {
+    top: usize,
+    end: usize,
+    /// Text length when the cut was made.
+    len: usize,
+    /// The chars before `end`.
+    tail: String,
+}
+impl Cut {
+    fn new(text: &Rope, top: usize, end: usize) -> Self {
+        // The tiles can be from the frame before an edit that made the text shorter.
+        let end = end.min(text.len_chars()).max(top);
+        Self {
+            top,
+            end,
+            len: text.len_chars(),
+            tail: cut_tail(text, top, end),
+        }
+    }
+    /// The end of the first tile for `top`, if this cut is for `top` and its text is still there.
+    /// An edit before the cut moves it by the change in text length.
+    fn find(&self, text: &Rope, top: usize, line_end: usize) -> Option<usize> {
+        if self.top != top {
+            return None;
+        }
+        let moved = self
+            .end
+            .checked_add_signed(text.len_chars() as isize - self.len as isize);
+        // A CRLF can follow the longest cut. A tile that grew by typing gets cut again.
+        let limit = line_end.min(top + CHUNK + 2);
+        [Some(self.end), moved]
+            .into_iter()
+            .flatten()
+            .find(|&end| end > top && end <= limit && cut_tail(text, top, end) == self.tail)
+    }
+}
 /// The table (or run of pipe lines that is not one) around the last line asked about.
 struct TableScan {
     revision: u64,
@@ -101,9 +186,12 @@ pub struct EditorView {
     /// Cursor and revision after the last Up/Down.
     vertical: Option<(usize, u64)>,
     palette: render::theme::Palette,
-    history: Vec<usize>,
+    /// Earlier values of `top`, each with the cut of its first tile.
+    history: Vec<Cut>,
     /// Top, revision and text length after the last scroll; `history` is valid only while all match.
     scrolled: (usize, u64, usize),
+    /// The cut of the first tile for `top`.
+    cut: Cut,
     /// Sorted char ranges to tint, e.g. every match of the find bar.
     pub highlights: Vec<(usize, usize)>,
     /// Scroll the caret into view on the next layout, when the tiles match the text.
@@ -252,6 +340,7 @@ impl EditorView {
         self.cache.clear();
         self.table = None;
         self.history.clear();
+        self.cut = Cut::default();
         self.vertical = None;
         self.desired_x = None;
     }
@@ -320,7 +409,8 @@ impl EditorView {
         self.rect = Some(rect);
         self.cache.extend(self.tiles.drain(..));
         let cursor_line = doc.text.char_to_line(doc.cursor);
-        let mut start = self.top.min(doc.text.len_chars());
+        let top = self.top.min(doc.text.len_chars());
+        let mut start = top;
         let mut y = 0.0;
         while y < rect.height as f32 + settings.font_size * 2.0 {
             let line = doc.text.char_to_line(start);
@@ -330,18 +420,15 @@ impl EditorView {
             } else {
                 doc.text.len_chars()
             };
-            let mut end = (start + CHUNK).min(line_end);
-            if end < line_end {
-                // Cut a long line after a space, so no word is split over two rows.
-                end = after_space(&doc.text, end, start);
-            }
-            // Don't split a CRLF pair between virtual chunks.
-            if end > start
-                && end < doc.text.len_chars()
-                && doc.text.char(end - 1) == '\r'
-                && doc.text.char(end) == '\n'
-            {
-                end += 1;
+            // In the middle of a long line, the first tile ends where it ended before. A cut
+            // made from `top` would move the cuts below it, and the text there would jump.
+            let kept = (start == top && start > line_start)
+                .then(|| self.cut.find(&doc.text, top, line_end))
+                .flatten();
+            let mut end = kept.unwrap_or_else(|| chunk_end(&doc.text, start, line_end));
+            // Keep the line break with the text: a tile of only "\n" or "\r\n" draws an empty row.
+            if doc.text.slice(end..line_end).chars().all(|c| matches!(c, '\r' | '\n')) {
+                end = line_end;
             }
             let source = doc.text.slice(start..end).to_string();
             let raw = settings.show_markers || line == cursor_line;
@@ -413,6 +500,7 @@ impl EditorView {
                 let line_bytes = line_starts(&preview.text);
                 Tile {
                     start,
+                    end,
                     y,
                     height,
                     preview,
@@ -428,6 +516,7 @@ impl EditorView {
                 }
             };
             tile.start = start;
+            tile.end = end;
             tile.y = y;
             if tile.preview.row == Some(RowKind::Delimiter) {
                 // The header rule takes a sliver, not a blank line.
@@ -443,6 +532,9 @@ impl EditorView {
                 break;
             }
             start = end;
+        }
+        if let Some(first) = self.tiles.first() {
+            self.cut = Cut::new(&doc.text, top, first.end);
         }
         while self.cache.len() > 128 {
             self.cache.pop_front();
@@ -714,23 +806,31 @@ impl EditorView {
             self.history.clear();
         }
         if rows > 0 {
+            // Row starts, each with the end of its tile. The next fill ends the first tile
+            // there, so a long line keeps its cuts and the rows below the new top stay.
             let mut starts = Vec::new();
             for tile in &self.tiles {
                 for run in tile.buffer.layout_runs() {
                     let byte =
                         tile.line_bytes[run.line_i] + run.glyphs.first().map_or(0, |g| g.start);
-                    starts.push(if run.line_top == 0. {
+                    let start = if run.line_top == 0. {
                         tile.start
                     } else {
                         tile.start + tile.preview.source_at(byte)
-                    });
+                    };
+                    starts.push((start, tile.end));
                 }
             }
-            starts.sort_unstable();
-            starts.dedup();
+            // An empty last row of a tile starts where the next tile starts; keep the next tile.
+            starts.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+            starts.dedup_by_key(|&mut (start, _)| start);
             // The tiles can be from the frame before an edit that made the text shorter.
-            for start in starts.into_iter().skip(1).take(rows as usize).filter(|&s| s <= len) {
-                self.history.push(self.top);
+            let starts = starts.into_iter().skip(1).take(rows as usize);
+            for (start, end) in starts.filter(|&(start, _)| start <= len) {
+                let cut = std::mem::replace(&mut self.cut, Cut::new(&doc.text, start, end));
+                // A cut for another top (the app moved `top`) is not kept.
+                let top = self.top;
+                self.history.push(if cut.top == top { cut } else { Cut { top, ..Cut::default() } });
                 self.top = start;
             }
             if self.history.len() > 4096 {
@@ -738,8 +838,9 @@ impl EditorView {
             }
         } else if !self.history.is_empty() {
             for _ in 0..-rows {
-                if let Some(top) = self.history.pop() {
-                    self.top = top.min(len);
+                if let Some(cut) = self.history.pop() {
+                    self.top = cut.top.min(len);
+                    self.cut = cut;
                 }
             }
         } else if rows < 0 {
@@ -1176,6 +1277,158 @@ mod tests {
             view.top = 1502;
             view.scroll(&doc, -1);
             assert!(view.top < 1502 && long[..view.top].ends_with(' '), "top is {}", view.top);
+        });
+    }
+    /// One long line of words that does not repeat, so equal tiles cannot match by chance.
+    fn long_line(words: usize) -> String {
+        let mut state = 7_u64;
+        let mut text = String::new();
+        for i in 0..words {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let word = ["a", "word", "longer", "**bold**", "`code`", "é漢字"][(state >> 61) as usize % 6];
+            text.push_str(&format!("{word}{i} "));
+        }
+        text
+    }
+    /// The tiles cover the text from `top` without gaps, and no tile is too long.
+    fn assert_tiles_cover(view: &EditorView, doc: &Document) {
+        let mut at = view.top;
+        for tile in &view.tiles {
+            assert_eq!(tile.start, at);
+            assert_eq!(tile.end - tile.start, tile.source.chars().count());
+            assert_eq!(doc.text.slice(tile.start..tile.end), tile.source.as_str());
+            assert!(tile.end - tile.start <= CHUNK + 2, "{} chars", tile.end - tile.start);
+            // A CRLF stays in one tile, and a line break never gets a tile of its own.
+            let split = tile.end < doc.text.len_chars()
+                && doc.text.char(tile.end - 1) == '\r'
+                && doc.text.char(tile.end) == '\n';
+            assert!(!split);
+            let line_start = doc.text.line_to_char(doc.text.char_to_line(tile.start));
+            assert!(tile.start == line_start || !matches!(tile.source.as_str(), "\n" | "\r\n"));
+            at = tile.end;
+        }
+    }
+    fn sources(view: &EditorView) -> Vec<(usize, String)> {
+        view.tiles.iter().map(|t| (t.start, t.source.clone())).collect()
+    }
+    #[test]
+    fn an_edit_in_a_long_line_shapes_only_the_tiles_near_it() {
+        let text = long_line(4000);
+        for (width, edit) in [(800, 10), (800, 1), (800, 2), (2400, 1), (2400, 2)] {
+            let (mut doc, blocks, settings, mut view, mut rect) = view_of(&text, 10);
+            rect.width = width;
+            FONTS.with(|fonts| {
+                let fonts = &mut fonts.borrow_mut();
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                assert!(view.tiles.len() >= 6);
+                // Type in the first tile, type at the first cut, delete across the second cut.
+                let boundary = view.tiles[edit % 10].start;
+                match edit {
+                    10 => doc.insert("x"),
+                    1 => {
+                        doc.select(boundary, false);
+                        doc.insert("y");
+                    }
+                    _ => {
+                        doc.select(boundary - 3, false);
+                        doc.select(boundary + 3, true);
+                        doc.insert("");
+                    }
+                }
+                let before: Vec<String> = view.tiles.iter().map(|t| t.source.clone()).collect();
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                assert_tiles_cover(&view, &doc);
+                // The last tile is new when the view now shows more or less text.
+                let shown = &view.tiles[..view.tiles.len() - 1];
+                let changed = shown.iter().filter(|t| !before.contains(&t.source)).count();
+                assert!(changed <= 2, "width {width}, edit {edit}: {changed} of {} tiles changed", shown.len());
+            });
+        }
+    }
+    #[test]
+    fn scrolling_a_long_line_keeps_its_cuts() {
+        let text = long_line(4000) + "\r\nend\r\n";
+        let (doc, blocks, settings, mut view, rect) = view_of(&text, 0);
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            let mut frames = vec![sources(&view)];
+            for _ in 0..40 {
+                view.scroll(&doc, 3);
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                assert_tiles_cover(&view, &doc);
+                // Every tile after the new first one starts where a tile started before.
+                let old: Vec<usize> = frames.last().unwrap().iter().map(|(start, _)| *start).collect();
+                for (start, _) in &sources(&view)[1..] {
+                    assert!(old.contains(start) || *start > *old.last().unwrap());
+                }
+                frames.push(sources(&view));
+            }
+            // Scrolling back up shows the same tiles as on the way down.
+            frames.pop();
+            while let Some(frame) = frames.pop() {
+                view.scroll(&doc, -3);
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                assert_eq!(sources(&view), frame);
+            }
+            assert_eq!(view.top, 0);
+        });
+    }
+    #[test]
+    fn typing_after_scrolling_into_a_long_line_keeps_the_text_below() {
+        let text = long_line(4000);
+        let (mut doc, blocks, settings, mut view, rect) = view_of(&text, 0);
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            view.scroll(&doc, 5);
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert!(view.top > 0 && view.tiles.len() >= 3);
+            let below: Vec<usize> = view.tiles[1..].iter().map(|t| t.start).collect();
+            doc.select(view.top + 5, false);
+            for typed in ["a", "b", " ", "c"] {
+                doc.insert(typed);
+                view.ensure_cursor();
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+            }
+            assert_tiles_cover(&view, &doc);
+            let moved: Vec<usize> = view.tiles[1..].iter().map(|t| t.start - 4).collect();
+            // The last tile can change when the view shows more or less text.
+            assert!(moved.len() + 1 >= below.len());
+            assert_eq!(moved[..below.len() - 1], below[..below.len() - 1]);
+        });
+    }
+    #[test]
+    fn a_crlf_after_a_long_line_stays_with_it() {
+        for length in 500..530 {
+            for word in ["a ", "é "] {
+                let text = word.repeat(length / 2) + "\r\nnext\r\n";
+                let (doc, blocks, settings, mut view, mut rect) = view_of(&text, 0);
+                rect.width = 20000;
+                FONTS.with(|fonts| view.layout(&doc, &blocks, &settings, &mut fonts.borrow_mut(), rect));
+                assert_tiles_cover(&view, &doc);
+                assert!(view.tiles.len() <= 4, "{length}: {} tiles", view.tiles.len());
+            }
+        }
+    }
+    #[test]
+    fn a_long_line_with_no_spaces_is_cut_by_its_text() {
+        let text: String = (0..3000).map(|i| char::from_u32(0x4e00 + (i * 7919) % 20000).unwrap()).collect();
+        let (mut doc, blocks, settings, mut view, rect) = view_of(&text, 3);
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            let before: Vec<String> = view.tiles.iter().map(|t| t.source.clone()).collect();
+            doc.insert("字");
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert_tiles_cover(&view, &doc);
+            let shown = &view.tiles[..view.tiles.len() - 1];
+            assert!(shown.iter().filter(|t| !before.contains(&t.source)).count() <= 2);
+            // The caret at the end of the text is drawn.
+            doc.select(doc.text.len_chars(), false);
+            view.ensure_cursor();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert!(view.caret(doc.cursor).is_some());
         });
     }
 }
