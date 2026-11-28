@@ -719,7 +719,12 @@ impl App {
         let empty = tab.document.text.len_chars() == 0 && !tab.loading;
         let untitled = tab.path.is_none();
         let (len_chars, len_lines, top_char) =
-            (tab.document.text.len_chars(), tab.document.text.len_lines(), tab.view.top);
+            (
+                tab.document.text.len_chars(),
+                tab.document.text.len_lines(),
+                // While a file streams in, `top` can be past the loaded text.
+                tab.view.top.min(tab.document.text.len_chars()),
+            );
         if empty && !focus {
             let hint = Rect {
                 x: editor_rect.x + self.s(10.),

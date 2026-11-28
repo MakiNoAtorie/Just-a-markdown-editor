@@ -23,6 +23,8 @@ pub struct Tile {
     source: String,
     raw: bool,
     code: bool,
+    /// The code fence open before this tile, if it starts a line.
+    fence: Option<(char, usize)>,
     /// Row kind and column widths this tile was asked to draw as a table.
     table: Option<(RowKind, Vec<usize>)>,
     width: f32,
@@ -350,6 +352,12 @@ impl EditorView {
                         .slice(line_start..(line_start + 3).min(line_end))
                         .to_string()
                         .starts_with("```"));
+            // Only a tile that starts a line knows which fence is open before it.
+            let fence = if start == line_start {
+                blocks.lines.get(line).and_then(|block| block.before)
+            } else {
+                None
+            };
             let width = rect.width as f32;
             let row = if !raw && !code && start == line_start && end == line_end {
                 self.table_row(doc, blocks, line)
@@ -360,6 +368,7 @@ impl EditorView {
                 tile.source == source
                     && tile.raw == raw
                     && tile.code == code
+                    && tile.fence == fence
                     && tile.table == row
                     && tile.width == width
                     && tile.size == settings.font_size
@@ -368,12 +377,13 @@ impl EditorView {
                 self.cache.remove(index).unwrap()
             } else {
                 let flowing = |fonts: &mut FontSystem| {
-                    let preview = markdown::present(
+                    let preview = markdown::present_in(
                         &source,
                         0,
                         if raw { Some(0) } else { None },
                         settings.show_markers,
                         code,
+                        fence,
                     );
                     let buffer = shape(&preview, Wrap::WordOrGlyph, width, settings, fonts);
                     (preview, buffer)
@@ -410,6 +420,7 @@ impl EditorView {
                     source,
                     raw,
                     code,
+                    fence,
                     table: row,
                     width,
                     size: settings.font_size,
