@@ -3889,7 +3889,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::SessionSaved(closing, result) => match result {
                 Ok(()) if closing => event_loop.exit(),
-                Ok(()) => {}
+                // Writing works again, so a later failed quit warns again.
+                Ok(()) => self.quit_anyway = false,
                 // The documents are saved or discarded, and the user saw the error once.
                 Err(_) if closing && self.quit_anyway => event_loop.exit(),
                 Err(error) if closing => {
