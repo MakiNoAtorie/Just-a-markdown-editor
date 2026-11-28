@@ -3,7 +3,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 /// Bytes of text the undo log may hold before the oldest steps are dropped.
@@ -13,6 +13,9 @@ pub static UNDO_LIMIT: AtomicUsize = AtomicUsize::new(50 * 1024 * 1024);
 /// Revisions that `mark_saved` can still look up. A save is done within a few edits,
 /// so older entries are dropped to keep the map small.
 const STATE_HISTORY: usize = 4096;
+
+/// The `id` of the next new document.
+static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 pub struct Edit {
@@ -33,6 +36,9 @@ impl Edit {
 }
 
 pub struct Document {
+    /// Unique for each document. A text that is loaded from disk again gets a new document,
+    /// so work that started on the old text can tell that its text is gone.
+    pub id: u64,
     pub text: Rope,
     pub cursor: usize,
     pub anchor: usize,
@@ -62,6 +68,7 @@ impl Document {
             "\n"
         };
         Self {
+            id: NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed),
             saved: text.clone(),
             text,
             cursor: 0,
@@ -141,6 +148,26 @@ impl Document {
         self.revision += 1;
         self.state = self.revision;
         self.record_state();
+    }
+    /// Like `replace_rope`, but then puts the caret and the anchor where `carets` says for
+    /// the new text. Redo puts them there again.
+    pub fn replace_with_carets(
+        &mut self,
+        range: Range<usize>,
+        inserted: Rope,
+        carets: impl FnOnce(&Rope) -> (usize, usize),
+    ) {
+        let revision = self.revision;
+        self.replace_rope(range, inserted);
+        if self.revision == revision {
+            return;
+        }
+        let (cursor, anchor) = carets(&self.text);
+        let len = self.text.len_chars();
+        (self.cursor, self.anchor) = (cursor.min(len), anchor.min(len));
+        if let Some(edit) = self.undo.back_mut() {
+            edit.after = (self.cursor, self.anchor);
+        }
     }
     /// Remembers which text state the current revision shows, and drops the oldest entries.
     fn record_state(&mut self) {
@@ -389,20 +416,25 @@ impl Document {
             _ => self.undo.push_back(last),
         }
     }
-    pub fn surround(&mut self, opening: &str, closing: &str) {
+    /// The selection without a trailing line break (for example of a triple-click selection).
+    /// Inline marks must close before that break, or the closing mark lands on the next line
+    /// and the mark is void. A selection that is only a line break is kept as it is.
+    fn inline_selection(&self) -> Range<usize> {
         let range = self.selection();
-        // Inline marks must close before a trailing line break (for example a triple-click
-        // selection), or the closing mark lands on the next line and the mark is void.
-        // A block opening (with a line break) wraps the whole selection.
         let mut trail = 0;
-        if !opening.contains('\n') && range.end > range.start && self.text.char(range.end - 1) == '\n' {
+        if range.end > range.start && self.text.char(range.end - 1) == '\n' {
             trail = if range.len() > 1 && self.text.char(range.end - 2) == '\r' { 2 } else { 1 };
-            // A selection that is only a line break is wrapped as it is.
             if trail == range.len() {
                 trail = 0;
             }
         }
-        let body = range.start..range.end - trail;
+        range.start..range.end - trail
+    }
+    pub fn surround(&mut self, opening: &str, closing: &str) {
+        let range = self.selection();
+        // A block opening (with a line break) wraps the whole selection.
+        let body = if opening.contains('\n') { range.clone() } else { self.inline_selection() };
+        let trail = range.end - body.end;
         let length = body.len();
         let mut inserted = Rope::from_str(opening);
         inserted.append(self.text.slice(body).into());
@@ -414,6 +446,102 @@ impl Document {
         if let Some(edit) = self.undo.back_mut() {
             edit.after = (self.cursor, self.anchor);
         }
+    }
+    /// Removes the inline `mark` (`**`, `*`, `~~` or a backtick) when the selection, or the
+    /// word at the caret, is wrapped by exactly this mark. Otherwise wraps the selection
+    /// (or puts an empty pair at the caret).
+    pub fn toggle_mark(&mut self, mark: &str) {
+        let Some((outer, inner)) = self.wrapped_by(mark) else {
+            self.surround(mark, mark);
+            return;
+        };
+        let caret = self.cursor;
+        let had_selection = !self.selection().is_empty();
+        let body: Rope = self.text.slice(inner.clone()).into();
+        self.replace_rope(outer.clone(), body);
+        let new_end = outer.start + inner.len();
+        if had_selection {
+            // Keep the text selected, so the same command wraps it again.
+            (self.anchor, self.cursor) = (outer.start, new_end);
+        } else {
+            // Keep the caret at the same place in the text of the word.
+            let caret = caret.clamp(inner.start, inner.end) - inner.start;
+            self.select(outer.start + caret, false);
+        }
+        if let Some(edit) = self.undo.back_mut() {
+            edit.after = (self.cursor, self.anchor);
+        }
+    }
+    /// For `toggle_mark`: the range of the text with its marks, and the range without them,
+    /// when the selection or the word at the caret is wrapped by exactly `mark`.
+    fn wrapped_by(&self, mark: &str) -> Option<(Range<usize>, Range<usize>)> {
+        let c = mark.chars().next()?;
+        let n = mark.chars().count();
+        if mark.chars().any(|other| other != c) {
+            return None;
+        }
+        let len = self.text.len_chars();
+        let char_at = |at: usize| (at < len).then(|| self.text.char(at));
+        let is_mark = |at: usize| char_at(at) == Some(c);
+        // Mark chars right before `at` (going left) and from `at` on (going right).
+        let run_left = |at: usize, limit: usize| (0..at.min(limit)).take_while(|i| is_mark(at - 1 - i)).count();
+        let run_right = |at: usize, end: usize| (at..end).take_while(|i| is_mark(*i)).count();
+        // `***a***` is bold and italic, so it holds both `**` and `*`.
+        let exact = |left: usize, right: usize| left == right && (left == n || (c == '*' && left == 3));
+        // A run as long as the outer marks inside the text means that the outer marks pair
+        // with it, as in `**a** and **b**`, and are no mark around the whole text.
+        let has_run = |range: Range<usize>, size: usize| {
+            let mut run = 0;
+            for ch in self.text.slice(range).chars().chain(['\n']) {
+                if ch == c {
+                    run += 1;
+                } else if std::mem::take(&mut run) == size {
+                    return true;
+                }
+            }
+            false
+        };
+        let body = self.inline_selection();
+        if !body.is_empty() {
+            // The marks are outside the selection: **[bold]**
+            let left = run_left(body.start, 8);
+            let right = run_right(body.end, (body.end + 8).min(len));
+            let alone = |left| !has_run(body.clone(), left);
+            if !is_mark(body.start) && !is_mark(body.end - 1) && exact(left, right) && alone(left) {
+                return Some((body.start - n..body.end + n, body.clone()));
+            }
+            // The marks are inside the selection: [**bold**]
+            let left = run_right(body.start, body.end);
+            let right = run_left(body.end, body.len());
+            let whole_runs = (body.start == 0 || !is_mark(body.start - 1)) && !is_mark(body.end);
+            let fits = whole_runs && left + right <= body.len() && exact(left, right);
+            if fits && !has_run(body.start + left..body.end - right, left) {
+                return Some((body.clone(), body.start + n..body.end - n));
+            }
+            return None;
+        }
+        // The word at the caret: stop at white space and at the mark char.
+        let word = |at: usize| !is_mark(at) && char_at(at).is_some_and(|ch| !ch.is_whitespace());
+        let mut start = self.cursor;
+        while start > 0 && self.cursor - start < 256 && word(start - 1) {
+            start -= 1;
+        }
+        let mut end = self.cursor;
+        while end < len && end - self.cursor < 256 && word(end) {
+            end += 1;
+        }
+        let (left, right) = (run_left(start, 8), run_right(end, (end + 8).min(len)));
+        if !exact(left, right) {
+            return None;
+        }
+        // An empty pair (`**|**`) is removed only when it stands alone. In `*|*bold**` the
+        // two stars belong to the bold mark.
+        let outside = |at: Option<char>| at.is_none_or(|ch| !ch.is_alphanumeric());
+        let before = (start > left).then(|| self.text.char(start - left - 1));
+        if start == end && !(outside(before) && outside(char_at(end + right))) {
+            return None;
+        }
+        Some((start - n..end + n, start..end))
     }
     pub fn prefix(&mut self, marker: &str, heading: bool) {
         if self.selection().is_empty() {
@@ -808,6 +936,61 @@ mod tests {
         let mut doc = doc_at("a\r\nb", 1, 3);
         doc.surround("*", "*");
         assert_eq!(doc.text.to_string(), "a*\r\n*b");
+    }
+    #[test]
+    fn marks_toggle_on_a_selection_and_at_the_caret() {
+        let toggle = |text: &str, anchor: usize, cursor: usize, mark: &str| {
+            let mut doc = doc_at(text, anchor, cursor);
+            doc.toggle_mark(mark);
+            (doc.text.to_string(), doc.selection())
+        };
+        // A selection inside the marks, or with the marks, loses them and stays selected.
+        assert_eq!(toggle("a **bold** b", 4, 8, "**"), ("a bold b".into(), 2..6));
+        assert_eq!(toggle("a **bold** b", 2, 10, "**"), ("a bold b".into(), 2..6));
+        assert_eq!(toggle("~~x~~\n", 0, 6, "~~"), ("x\n".into(), 0..1));
+        // Marks that pair with marks inside the selection stay.
+        assert_eq!(toggle("**a** and **b**", 0, 15, "**"), ("****a** and **b****".into(), 2..17));
+        assert_eq!(toggle("**a** and **b**", 2, 13, "**"), ("****a** and **b****".into(), 4..15));
+        // Other marks inside are kept.
+        assert_eq!(toggle("*a **b** c*", 0, 11, "*"), ("a **b** c".into(), 0..9));
+        // Otherwise the selection is wrapped, so the command toggles.
+        assert_eq!(toggle("a bold b", 2, 6, "**"), ("a **bold** b".into(), 4..8));
+        // Italic is not bold: `**` around the selection is no `*` mark.
+        assert_eq!(toggle("**bold**", 2, 6, "*"), ("***bold***".into(), 3..7));
+        // Bold and italic together hold both marks.
+        assert_eq!(toggle("***x***", 3, 4, "*"), ("**x**".into(), 2..3));
+        assert_eq!(toggle("***x***", 3, 4, "**"), ("*x*".into(), 1..2));
+        // The word at the caret.
+        assert_eq!(toggle("say `code`.", 7, 7, "`"), ("say code.".into(), 6..6));
+        assert_eq!(toggle("say *it* now", 6, 6, "**"), ("say *i****t* now".into(), 8..8));
+        // An empty pair goes away, but stars of a bold mark do not.
+        assert_eq!(toggle("a **** b", 4, 4, "**"), ("a  b".into(), 2..2));
+        assert_eq!(toggle("*", 1, 1, "*"), ("***".into(), 2..2));
+        let mut doc = doc_at("*a*", 1, 1);
+        doc.select(1, false);
+        doc.toggle_mark("*");
+        assert_eq!(doc.text.to_string(), "a");
+        doc.undo();
+        assert_eq!((doc.text.to_string(), doc.cursor), ("*a*".into(), 1));
+        doc.redo();
+        assert_eq!((doc.text.to_string(), doc.cursor), ("a".into(), 0));
+    }
+    #[test]
+    fn redo_of_a_replace_puts_the_carets_back() {
+        let mut doc = doc_at("foo bar foo", 4, 7);
+        doc.replace_with_carets(0..11, Rope::from_str("x bar x"), |text| {
+            assert_eq!(text.to_string(), "x bar x");
+            (5, 2)
+        });
+        assert_eq!((doc.cursor, doc.anchor), (5, 2));
+        doc.undo();
+        assert_eq!((doc.cursor, doc.anchor), (7, 4));
+        doc.redo();
+        assert_eq!((doc.text.to_string(), doc.cursor, doc.anchor), ("x bar x".into(), 5, 2));
+        // A stale range changes nothing and keeps the carets.
+        doc.replace_with_carets(5..99, Rope::new(), |_| (0, 0));
+        assert_eq!((doc.cursor, doc.anchor), (5, 2));
+        assert_ne!(Document::default().id, Document::default().id);
     }
     #[test]
     fn line_prefix_keeps_caret_and_selection() {

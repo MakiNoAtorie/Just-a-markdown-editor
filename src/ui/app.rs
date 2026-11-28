@@ -64,12 +64,15 @@ pub enum UserEvent {
     Error(String),
     /// True for the final write before quit.
     SessionSaved(bool, Result<(), String>),
-    /// Tab id, disk epoch and revision of the searched text, and what changed (`None`: no matches).
-    Replaced(u64, u64, u64, Option<workspace::Replacement>),
+    /// Tab id, document id and revision of the searched text, the cursor and anchor at the
+    /// start, and what changed (`None`: no matches).
+    Replaced(u64, u64, u64, [usize; 2], Option<workspace::Replacement>),
     ConfigWatch(notify::RecommendedWatcher),
     ConfigChanged,
     SettingsUpdated(Result<Settings, String>),
-    OpenResolved(Option<(PathBuf, PathBuf)>),
+    /// Files to open as (folder, file name), `None` for a file that cannot be opened, and
+    /// notes for the status bar from before the files were resolved.
+    OpenResolved(Vec<Option<(PathBuf, PathBuf)>>, Vec<String>),
 }
 #[derive(Clone, Copy)]
 pub enum Choose {
@@ -230,7 +233,21 @@ pub struct App {
     system_light: bool,
     hover_since: Option<Instant>,
     recent: Vec<PathBuf>,
+    /// The last known size and position of the normal window (not maximized, minimized or
+    /// fullscreen), and if the window was maximized.
     saved_window: Option<WindowState>,
+    /// Files dropped on the window since the last `about_to_wait`. Windows sends one event
+    /// per file, so the files of one drop are opened together.
+    dropped: Vec<PathBuf>,
+    /// The tab whose Save as dialog is open. Only one dialog opens at a time.
+    save_dialog: Option<u64>,
+    /// Outside-workspace tabs whose file changed, checked once the events stop.
+    tab_changes: Option<TabChanges>,
+    /// Old paths of renames that still run. Saves of the affected tabs wait, because they
+    /// would write the old file again.
+    renaming: Vec<PathBuf>,
+    /// Tabs whose save waits for a running rename.
+    waiting_saves: BTreeSet<u64>,
 }
 /// Word around `pos` for double-click selection; scans at most 256 chars each way.
 fn word_bounds(text: &Rope, pos: usize) -> (usize, usize) {
@@ -299,6 +316,81 @@ fn same_line_column(before: &Rope, after: &Rope, position: usize) -> usize {
     };
     (after.line_to_char(line) + column).min(end)
 }
+/// Where a caret at `position` in `before` goes after Replace All changed `range` of it.
+/// Used when the caret moved while Replace All ran, so the result has no place for it.
+/// Outside `range` the text is the same, and inside it the caret keeps its line and column,
+/// because Replace All keeps the line breaks.
+fn caret_after_replace(before: &Rope, after: &Rope, range: &std::ops::Range<usize>, position: usize) -> usize {
+    let position = position.min(before.len_chars());
+    if position <= range.start {
+        return position;
+    }
+    if position >= range.end {
+        return (position + after.len_chars()).saturating_sub(before.len_chars());
+    }
+    let line = before.char_to_line(position);
+    let column = position - before.line_to_char(line);
+    let line = line.min(after.len_lines() - 1);
+    let text = after.line(line);
+    let mut end = text.len_chars();
+    while end > 0 && matches!(text.char(end - 1), '\n' | '\r') {
+        end -= 1;
+    }
+    after.line_to_char(line) + column.min(end)
+}
+/// The workspace for files that open together, given as (folder, file name) pairs: the open
+/// workspace when one of the files is in it, otherwise the folder that holds the most of
+/// the files, also in its subfolders. On a tie the folder of the earlier file wins.
+fn files_workspace(files: &[(PathBuf, PathBuf)], current: Option<&Path>) -> Option<PathBuf> {
+    if let Some(current) = current.filter(|c| files.iter().any(|(root, _)| root == c)) {
+        return Some(current.to_path_buf());
+    }
+    let mut best: Option<(&PathBuf, usize)> = None;
+    for (root, _) in files {
+        let count = files.iter().filter(|(other, _)| other.starts_with(root)).count();
+        if best.is_none_or(|(_, most)| count > most) {
+            best = Some((root, count));
+        }
+    }
+    best.map(|(root, _)| root.clone())
+}
+/// The recent folders to list: without the open workspace and without repeats. Older
+/// sessions can hold a folder also with a \\?\ prefix, so the plain forms are compared.
+fn recent_folders<'a>(recent: &'a [PathBuf], root: Option<&Path>) -> Vec<&'a PathBuf> {
+    let mut seen: Vec<PathBuf> = root.map(platform::plain_path).into_iter().collect();
+    recent
+        .iter()
+        .filter(|path| {
+            let plain = platform::plain_path(path);
+            let new = !seen.contains(&plain);
+            seen.push(plain);
+            new
+        })
+        .collect()
+}
+/// File events of tabs outside the workspace. A save or a copy gives many events, so the
+/// file is read once, when the events stop (like `workspace::ChangeBatch`).
+struct TabChanges {
+    tabs: BTreeSet<u64>,
+    first: Instant,
+    last: Instant,
+}
+impl TabChanges {
+    /// Time without events before the files are read.
+    const QUIET: Duration = Duration::from_millis(250);
+    /// Longest wait while events keep arriving.
+    const MAX_WAIT: Duration = Duration::from_secs(2);
+    fn new(now: Instant) -> Self {
+        Self { tabs: BTreeSet::new(), first: now, last: now }
+    }
+    fn add(&mut self, tab: u64, now: Instant) {
+        self.tabs.insert(tab);
+        self.last = now;
+    }
+    fn due(&self) -> Instant {
+        (self.last + Self::QUIET).min(self.first + Self::MAX_WAIT)
+    }
+}
 #[cfg(test)]
 mod helper_tests {
     use super::*;
@@ -315,6 +407,57 @@ mod helper_tests {
         assert_eq!(same_line_column(&before, &shorter, 10), 6);
         // A top past the end of the text stays inside the new text.
         assert_eq!(same_line_column(&before, &shorter, 999), shorter.len_chars());
+    }
+    #[test]
+    fn a_moved_caret_keeps_its_place_after_replace_all() {
+        let before = Rope::from_str("x foo\nfoo foo y\nz foo\nend");
+        let after = Rope::from_str("x a\na a y\nz a\nend");
+        let range = 2..21;
+        // Before and after the changed range, the text is the same.
+        assert_eq!(caret_after_replace(&before, &after, &range, 1), 1);
+        assert_eq!(caret_after_replace(&before, &after, &range, 23), 15);
+        assert_eq!(caret_after_replace(&before, &after, &range, 99), after.len_chars());
+        // Inside it, the caret keeps its line and column, but stays before the line break.
+        assert_eq!(caret_after_replace(&before, &after, &range, 6), 4);
+        assert_eq!(caret_after_replace(&before, &after, &range, 13), 9);
+        assert_eq!(caret_after_replace(&before, &after, &range, 15), 9);
+    }
+    #[test]
+    fn files_opened_together_share_one_workspace() {
+        let file = |root: &str, name: &str| (PathBuf::from(root), PathBuf::from(name));
+        let files = [file("/b", "1.md"), file("/a", "2.md"), file("/a", "3.md")];
+        assert_eq!(files_workspace(&files, None), Some("/a".into()));
+        // The open workspace stays when one of the files is in it.
+        assert_eq!(files_workspace(&files, Some(Path::new("/b"))), Some("/b".into()));
+        assert_eq!(files_workspace(&files, Some(Path::new("/c"))), Some("/a".into()));
+        // A folder that holds the other folders takes all files.
+        let nested = [file("/a/b", "1.md"), file("/a/c", "2.md"), file("/a", "3.md")];
+        assert_eq!(files_workspace(&nested, None), Some("/a".into()));
+        // On a tie the first file wins.
+        let tie = [file("/b", "1.md"), file("/a", "2.md")];
+        assert_eq!(files_workspace(&tie, None), Some("/b".into()));
+        assert_eq!(files_workspace(&[], None), None);
+    }
+    #[test]
+    fn recent_folders_hide_the_workspace_and_repeats() {
+        let recent: Vec<PathBuf> = ["/a", "/b", "/a", "/c"].iter().map(PathBuf::from).collect();
+        let shown = recent_folders(&recent, Some(Path::new("/b")));
+        assert_eq!(shown, [&recent[0], &recent[3]]);
+        #[cfg(windows)]
+        {
+            let recent = vec![PathBuf::from(r"\\?\C:\notes"), PathBuf::from(r"C:\other")];
+            assert_eq!(recent_folders(&recent, Some(Path::new(r"C:\notes"))), [&recent[1]]);
+        }
+    }
+    #[test]
+    fn tab_changes_wait_for_quiet_but_not_forever() {
+        let start = Instant::now();
+        let mut changes = TabChanges::new(start);
+        changes.add(3, start);
+        assert_eq!(changes.due(), start + TabChanges::QUIET);
+        changes.add(3, start + Duration::from_millis(1900));
+        assert_eq!(changes.due(), start + TabChanges::MAX_WAIT);
+        assert_eq!(changes.tabs.len(), 1);
     }
     #[test]
     fn task_mark_needs_a_box_around_the_mark() {
@@ -449,6 +592,11 @@ impl App {
             hover_since: None,
             recent: Vec::new(),
             saved_window: None,
+            dropped: Vec::new(),
+            save_dialog: None,
+            tab_changes: None,
+            renaming: Vec::new(),
+            waiting_saves: BTreeSet::new(),
         }
     }
     fn id(&mut self) -> u64 {
@@ -578,6 +726,9 @@ impl App {
         }
     }
     fn set_workspace(&mut self, root: PathBuf) {
+        // The result of a running rename is for the old workspace and is ignored.
+        self.renaming.clear();
+        self.run_waiting_saves();
         // Older sessions can hold the same folder with a \\?\ prefix.
         let plain = platform::plain_path(&root);
         self.recent.retain(|r| platform::plain_path(r) != plain);
@@ -816,14 +967,7 @@ impl App {
                     .zip(self.storage.as_ref())
                     .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
         }) {
-            for pane in self.split.pane_ids() {
-                if let Some(p) = self.split.pane_mut(pane) {
-                    if let Some(index) = p.tabs.iter().position(|t| *t == id) {
-                        p.active = index;
-                        self.active_pane = pane;
-                    }
-                }
-            }
+            self.activate_tab(id);
             if let (Some(tab), Some(position)) = (self.tabs.get_mut(&id), position) {
                 tab.document.select(position, false);
                 tab.view.ensure_cursor();
@@ -858,30 +1002,120 @@ impl App {
         self.redraw();
         Some(id)
     }
-    /// Opens a file from Open file, drag and drop or the command line. A file outside
-    /// the workspace makes its folder the new workspace (see `UserEvent::OpenResolved`).
-    fn open_absolute(&mut self, path: PathBuf) {
-        if !workspace::markdown_file(&path) {
-            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-            self.status = format!("Only Markdown files can be opened: {name}");
-            self.redraw();
-            return;
+    /// Shows tab `id` in its pane and makes that pane active.
+    fn activate_tab(&mut self, id: u64) {
+        for pane in self.split.pane_ids() {
+            if let Some(p) = self.split.pane_mut(pane) {
+                if let Some(index) = p.tabs.iter().position(|t| *t == id) {
+                    p.active = index;
+                    self.active_pane = pane;
+                }
+            }
         }
-        let inside = self
-            .root
-            .as_deref()
-            .and_then(|root| platform::relative_to(root, &path));
-        if let Some(relative) = inside {
-            self.open_relative(relative, None);
+    }
+    /// Opens files from Open file, drag and drop or the command line. Files outside the
+    /// workspace can make their folder the new workspace (see `open_resolved`).
+    fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        let (markdown, other): (Vec<_>, Vec<_>) =
+            paths.into_iter().partition(|path| workspace::markdown_file(path));
+        let mut notes = Vec::new();
+        if let Some(path) = other.first() {
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            notes.push(match other.len() {
+                1 => format!("Only Markdown files can be opened: {name}"),
+                n => format!("Only Markdown files can be opened: {name} and {} more", n - 1),
+            });
+        }
+        let inside: Option<Vec<PathBuf>> = markdown
+            .iter()
+            .map(|path| self.root.as_deref().and_then(|root| platform::relative_to(root, path)))
+            .collect();
+        // All files of the batch go to the worker when one is outside the workspace, so that
+        // `open_resolved` picks the workspace for all of them.
+        if let Some(inside) = inside {
+            for relative in inside {
+                self.open_relative(relative, None);
+            }
+            if !notes.is_empty() {
+                self.status = notes.join(" · ");
+            }
+            self.redraw();
             return;
         }
         // The worker also finds files inside the workspace that are written differently.
         let current = self.root.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let resolved = platform::workspace_file(&path, current.as_deref());
-            let _ = proxy.send_event(UserEvent::OpenResolved(resolved));
+            let resolved = markdown
+                .iter()
+                .map(|path| platform::workspace_file(path, current.as_deref()))
+                .collect();
+            let _ = proxy.send_event(UserEvent::OpenResolved(resolved, notes));
         });
+    }
+    /// Opens the files that `open_paths` resolved. Files from different folders share one
+    /// workspace (see `files_workspace`); the others open in tabs outside the workspace.
+    fn open_resolved(&mut self, resolved: Vec<Option<(PathBuf, PathBuf)>>, mut notes: Vec<String>) {
+        match resolved.iter().filter(|file| file.is_none()).count() {
+            0 => {}
+            1 if resolved.len() == 1 => notes.push("Cannot open this file".into()),
+            n => notes.push(format!("Cannot open {n} of the files")),
+        }
+        let files: Vec<_> = resolved.into_iter().flatten().collect();
+        let root = files_workspace(&files, self.root.as_deref());
+        let change = root.is_some() && root != self.root;
+        if change && self.tabs.values().any(|t| t.document.dirty()) {
+            notes.push("Save your edits before changing workspace.".into());
+        } else if let Some(root) = root {
+            if change {
+                self.clear_tabs();
+                self.set_workspace(root.clone());
+            }
+            let mut others = 0;
+            for (folder, name) in files {
+                match folder.strip_prefix(&root) {
+                    Ok(below) => {
+                        self.open_relative(below.join(name), None);
+                    }
+                    Err(_) => {
+                        self.open_outside(folder, name);
+                        others += 1;
+                    }
+                }
+            }
+            match others {
+                0 => {}
+                1 => notes.push("1 file from another folder is open outside the workspace".into()),
+                n => notes.push(format!("{n} files from other folders are open outside the workspace")),
+            }
+        }
+        if !notes.is_empty() {
+            self.status = notes.join(" · ");
+        }
+        self.redraw();
+    }
+    /// Opens file `path` of folder `root` in a tab outside the workspace, or shows its tab
+    /// when it is already open.
+    fn open_outside(&mut self, root: PathBuf, path: PathBuf) {
+        let open = self
+            .tabs
+            .iter()
+            .find(|(_, tab)| tab.root.as_ref() == Some(&root) && tab.path.as_ref() == Some(&path))
+            .map(|(&id, _)| id);
+        match open {
+            Some(id) => self.activate_tab(id),
+            None => self.open_saved_tab(SessionTab { root: Some(root), path, cursor: 0, top: 0 }),
+        }
+    }
+    /// Opens a tab from session data (for example a closed tab) in the active pane.
+    fn open_saved_tab(&mut self, saved: SessionTab) {
+        let single = SessionSplit::Pane { tabs: vec![saved], active: 0 };
+        if let Split::Pane(restored) = self.restore_split(single) {
+            if let Some(pane) = self.split.pane_mut(self.active_pane) {
+                pane.tabs.extend(restored.tabs);
+                pane.active = pane.tabs.len() - 1;
+            }
+        }
     }
     /// Tells the scanner to drop its state for tab `id`.
     fn forget_scan(&self, id: u64) {
@@ -899,6 +1133,7 @@ impl App {
         }
         let old = std::mem::take(&mut self.tabs);
         std::thread::spawn(move || drop(old));
+        self.folded.clear();
         let pane = self.id();
         self.split = Split::Pane(Pane {
             id: pane,
@@ -908,7 +1143,33 @@ impl App {
         self.active_pane = pane;
         self.new_tab(pane);
     }
+    /// True when tab `id` shows a file or folder that a running rename moves.
+    fn waits_for_rename(&self, id: u64) -> bool {
+        let Some(tab) = self.tabs.get(&id).filter(|tab| tab.root == self.root) else {
+            return false;
+        };
+        let Some(path) = &tab.path else {
+            return false;
+        };
+        self.renaming.iter().any(|old| path.starts_with(old))
+    }
+    /// Runs the saves that waited for a rename. A save that still waits for another rename
+    /// goes back to `waiting_saves`.
+    fn run_waiting_saves(&mut self) {
+        for id in std::mem::take(&mut self.waiting_saves) {
+            self.save(id, false);
+        }
+    }
     fn save(&mut self, id: u64, save_as: bool) {
+        if self.waits_for_rename(id) {
+            // A save now would write the old file again. The `Operation` event saves the tab.
+            self.waiting_saves.insert(id);
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                tab.edited = None;
+            }
+            self.status = "The file is saved when the rename is done.".into();
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(&id) else {
             return;
         };
@@ -920,7 +1181,12 @@ impl App {
             return;
         }
         if save_as || tab.path.is_none() {
+            if self.save_dialog.is_some() {
+                self.status = "Finish the open Save as dialog first.".into();
+                return;
+            }
             tab.edited = None;
+            self.save_dialog = Some(id);
             self.choose(Choose::Save(id));
             return;
         }
@@ -967,6 +1233,7 @@ impl App {
         }
         if let Some(tab) = self.tabs.remove(&id) {
             self.forget_scan(id);
+            self.folded.retain(|(tab, _)| *tab != id);
             if let Some(path) = &tab.path {
                 // Keep the absolute root: the workspace can change before Reopen.
                 self.closed.push(SessionTab {
@@ -1142,10 +1409,9 @@ impl App {
                 overlay.rows = rows.into_iter().map(|(_, row)| row).collect();
             }
             Kind::Recent => {
-                overlay.rows = self
-                    .recent
-                    .iter()
-                    .filter(|path| Some(*path) != self.root.as_ref() && path.is_dir())
+                overlay.rows = recent_folders(&self.recent, self.root.as_deref())
+                    .into_iter()
+                    .filter(|path| path.is_dir())
                     .filter(|path| workspace::fuzzy(&query, &path.to_string_lossy()).is_some())
                     .map(|path| Row {
                         label: path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()),
@@ -1255,7 +1521,7 @@ impl App {
                                         .to_string_lossy()
                                         .into_owned(),
                                     hint: path.to_string_lossy().into_owned(),
-                                    action: Action::File(path, 0),
+                                    action: Action::File(path),
                                 })
                                 .collect();
                         }
@@ -1352,6 +1618,10 @@ impl App {
             self.status = "Open a workspace folder first.".into();
             return;
         };
+        if let FileOp::Rename(old, _) = &operation {
+            // Edits made while the rename runs are saved when it is done.
+            self.renaming.push(old.clone());
+        }
         let generation = self.generation;
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
@@ -1371,7 +1641,7 @@ impl App {
                 self.overlay = None;
                 self.command(command);
             }
-            Action::File(path, _) => {
+            Action::File(path) => {
                 self.overlay = None;
                 self.open_relative(path, None);
             }
@@ -1664,11 +1934,35 @@ impl App {
                 return;
             }
             self.after_save = Some(kind);
+            // Untitled tabs need a Save as dialog each. They open one after the other, in
+            // `save_next_untitled`, when the save before is done.
             for id in ids {
-                self.save(id, false);
+                if self.tabs.get(&id).is_some_and(|t| t.path.is_some()) {
+                    self.save(id, false);
+                }
             }
+            self.save_next_untitled();
         }
         self.redraw();
+    }
+    /// While Close, Quit or Change workspace waits for saves: opens the Save as dialog for the
+    /// next untitled tab with edits, unless a Save as dialog is open already.
+    fn save_next_untitled(&mut self) {
+        let Some(after) = &self.after_save else {
+            return;
+        };
+        if self.save_dialog.is_some() {
+            return;
+        }
+        let next = self
+            .tabs
+            .iter()
+            .filter(|(id, _)| !matches!(after, Kind::Close(close) if close != *id))
+            .find(|(_, t)| t.path.is_none() && !t.saving && t.document.dirty())
+            .map(|(&id, _)| id);
+        if let Some(id) = next {
+            self.save(id, false);
+        }
     }
     fn goto_line(&mut self, query: &str) {
         let Ok(line) = query.trim().parse::<usize>() else {
@@ -1714,6 +2008,17 @@ impl App {
             self.note(problem);
             return;
         }
+        if let Kind::Rename(old) = &kind {
+            // A save that started while the dialog was open would still write to the old path.
+            if self.tabs.values().any(|t| {
+                t.root == self.root
+                    && t.path.as_ref().is_some_and(|p| p.starts_with(old))
+                    && (t.saving || t.document.dirty())
+            }) {
+                self.note("Save or close your edits before renaming this file or folder.");
+                return;
+            }
+        }
         self.overlay = None;
         self.operation(match kind {
             Kind::Rename(old) => FileOp::Rename(old, path),
@@ -1748,13 +2053,15 @@ impl App {
         };
         if all {
             let snapshot = tab.document.text.clone();
-            let (revision, epoch) = (tab.document.revision, tab.disk_epoch);
+            // A save changes the disk epoch but not the text, so the document id and the
+            // revision tell if the result still fits the text.
+            let (document, revision) = (tab.document.id, tab.document.revision);
             let carets = [tab.document.cursor, tab.document.anchor];
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
                 let text = snapshot.to_string();
                 let result = workspace::replace_all(&text, &query, &replacement, case, carets);
-                let _ = proxy.send_event(UserEvent::Replaced(id, epoch, revision, result));
+                let _ = proxy.send_event(UserEvent::Replaced(id, document, revision, carets, result));
             });
             self.status = "Replacing all matches…".into();
             self.redraw();
@@ -2082,14 +2389,8 @@ impl App {
                 if let Some(saved) = self.closed.pop() {
                     if saved.root.is_some() && saved.root == self.root {
                         self.open_relative(saved.path, Some(saved.cursor));
-                    } else if let Split::Pane(restored) = self.restore_split(SessionSplit::Pane {
-                        tabs: vec![saved],
-                        active: 0,
-                    }) {
-                        if let Some(pane) = self.split.pane_mut(self.active_pane) {
-                            pane.tabs.extend(restored.tabs);
-                            pane.active = pane.tabs.len() - 1;
-                        }
+                    } else {
+                        self.open_saved_tab(saved);
                     }
                 }
             }
@@ -2170,15 +2471,15 @@ impl App {
                 if let Some(id) = editable {
                     let doc = &mut self.tabs.get_mut(&id).unwrap().document;
                     match command {
-                        Command::Bold => doc.surround("**", "**"),
-                        Command::Italic => doc.surround("*", "*"),
-                        Command::Strike => doc.surround("~~", "~~"),
+                        Command::Bold => doc.toggle_mark("**"),
+                        Command::Italic => doc.toggle_mark("*"),
+                        Command::Strike => doc.toggle_mark("~~"),
                         Command::Heading(level) => {
                             doc.prefix(&format!("{} ", "#".repeat(level as usize)), true)
                         }
                         Command::Bullet => doc.prefix("- ", false),
                         Command::Numbered => doc.prefix("1. ", false),
-                        Command::InlineCode => doc.surround("`", "`"),
+                        Command::InlineCode => doc.toggle_mark("`"),
                         Command::CodeBlock => {
                             let eol = doc.line_ending;
                             doc.surround(&format!("```{eol}"), &format!("{eol}```"));
@@ -2648,6 +2949,19 @@ impl App {
         self.saved_window = Some(state);
         Some(state)
     }
+    /// Keeps the geometry of a normal window at once, after a move or resize. A session
+    /// save can come after the window is maximized or fullscreen, and then it has no normal
+    /// geometry to read.
+    fn remember_window(&mut self) {
+        let normal = self.window.as_ref().is_some_and(|window| {
+            window.fullscreen().is_none()
+                && !window.is_minimized().unwrap_or(false)
+                && !window.is_maximized()
+        });
+        if normal {
+            self.window_state();
+        }
+    }
     /// Writes session.toml. With `close`, the app exits when the write is done.
     fn persist_session(&mut self, close: bool) {
         if self.session_closing {
@@ -2797,6 +3111,15 @@ impl App {
         if let Some(due) = self.changes.as_ref().map(|changes| changes.due()) {
             if due <= now {
                 self.refresh_changes();
+            } else {
+                next = Some(next.map_or(due, |other: Instant| other.min(due)));
+            }
+        }
+        if let Some(due) = self.tab_changes.as_ref().map(TabChanges::due) {
+            if due <= now {
+                for id in self.tab_changes.take().map(|c| c.tabs).unwrap_or_default() {
+                    self.check_external(id);
+                }
             } else {
                 next = Some(next.map_or(due, |other: Instant| other.min(due)));
             }
@@ -3495,30 +3818,19 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.dropped.is_empty() {
+            let dropped = std::mem::take(&mut self.dropped);
+            self.open_paths(dropped);
+        }
         self.autosave(event_loop);
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::OpenResolved(Some((root, relative))) => {
-                if self.root.as_ref() == Some(&root) {
-                    // The file is in the open workspace, or several dropped files share a folder.
-                    self.open_relative(relative, None);
-                } else if self.tabs.values().any(|t| t.document.dirty()) {
-                    self.status = "Save your edits before changing workspace.".into();
-                } else {
-                    self.clear_tabs();
-                    self.set_workspace(root);
-                    self.open_relative(relative, None);
-                }
-                self.redraw();
-            }
-            UserEvent::OpenResolved(None) => {
-                self.status = "Cannot open this file".into();
-                self.redraw();
-            }
+            UserEvent::OpenResolved(files, notes) => self.open_resolved(files, notes),
             UserEvent::Chosen(Some(root), Choose::Folder) => self.switch_workspace(root),
-            UserEvent::Chosen(Some(path), Choose::File) => self.open_absolute(path),
+            UserEvent::Chosen(Some(path), Choose::File) => self.open_paths(vec![path]),
             UserEvent::Chosen(Some(path), Choose::Save(id)) => {
+                self.save_dialog = None;
                 // The tab can close while the dialog is open.
                 let Some(tab) = self.tabs.get(&id) else {
                     self.after_save = None;
@@ -3566,9 +3878,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Chosen(None, Choose::Save(id)) => {
+                self.save_dialog = None;
                 if let Some(tab) = self.tabs.get_mut(&id).filter(|t| t.document.dirty()) {
                     tab.edited = Some(Instant::now());
                 }
+                // Cancel stops Close, Quit or Change workspace; their dialog stays open.
                 self.after_save = None;
             }
             UserEvent::Chosen(None, _) => {
@@ -3677,6 +3991,7 @@ impl ApplicationHandler<UserEvent> for App {
                             // This save was for an older revision; save again so the dialog can finish.
                             self.save(id, false);
                         }
+                        self.save_next_untitled();
                     }
                 }
             }
@@ -3733,7 +4048,11 @@ impl ApplicationHandler<UserEvent> for App {
                     tab.watcher = Some(watcher);
                 }
             }
-            UserEvent::TabChanged(id) => self.check_external(id),
+            UserEvent::TabChanged(id) => {
+                // Read the file once the events stop, in `autosave`.
+                let now = Instant::now();
+                self.tab_changes.get_or_insert_with(|| TabChanges::new(now)).add(id, now);
+            }
             UserEvent::Files(generation, files) if generation == self.generation => {
                 self.files = files;
                 if self
@@ -3805,7 +4124,7 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         // A file argument replaces the saved workspace and tabs, not the panels.
                         if let Some(path) = argument {
-                            self.open_absolute(PathBuf::from(path));
+                            self.open_paths(vec![PathBuf::from(path)]);
                         } else if let Some(session) = session {
                             if let Some(root) = session.workspace {
                                 self.set_workspace(root);
@@ -3815,6 +4134,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     self.forget_scan(id);
                                 }
                                 self.tabs.clear();
+                                self.folded.clear();
                                 self.split = self.restore_split(split);
                                 self.active_pane = self.split.first_pane();
                             }
@@ -3825,6 +4145,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Operation(generation, operation, result)
                 if generation == self.generation =>
             {
+                let renamed = match &operation {
+                    FileOp::Rename(old, _) => Some(old.clone()),
+                    _ => None,
+                };
                 match result {
                     Ok(()) => {
                         match operation {
@@ -3870,6 +4194,13 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     Err(error) => self.status = error,
                 }
+                if let Some(old) = renamed {
+                    // After the tab paths changed, or after a failed rename with the old paths.
+                    if let Some(index) = self.renaming.iter().position(|path| *path == old) {
+                        self.renaming.remove(index);
+                    }
+                    self.run_waiting_saves();
+                }
             }
             UserEvent::SessionSaved(closing, result) => match result {
                 Ok(()) if closing => event_loop.exit(),
@@ -3885,19 +4216,26 @@ impl ApplicationHandler<UserEvent> for App {
                 Err(error) => self.status = error,
             },
             UserEvent::Error(error) => self.status = error,
-            UserEvent::Replaced(id, epoch, revision, result) => {
+            UserEvent::Replaced(id, document, revision, carets, result) => {
                 if let Some(tab) = self.tabs.get_mut(&id) {
-                    if tab.document.revision != revision || tab.disk_epoch != epoch {
+                    if tab.document.revision != revision || tab.document.id != document {
                         self.status =
                             "The document changed during replace-all. Please run it again.".into();
                     } else if let Some(done) = result {
                         // One edit, so one undo step, that covers only the first to the last match.
                         let doc = &mut tab.document;
                         let before = doc.text.clone();
-                        doc.replace_rope(done.range, done.text);
-                        let len = doc.text.len_chars();
-                        doc.cursor = done.carets[0].min(len);
-                        doc.anchor = done.carets[1].min(len);
+                        let range = done.range.clone();
+                        // The caret can move (without an edit) while the replace runs.
+                        let now = [doc.cursor, doc.anchor];
+                        doc.replace_with_carets(done.range, done.text, |after| {
+                            if now == carets {
+                                (done.carets[0], done.carets[1])
+                            } else {
+                                let place = |at| caret_after_replace(&before, after, &range, at);
+                                (place(now[0]), place(now[1]))
+                            }
+                        });
                         // `top` is a char index, so changes above it would start the view
                         // in the middle of a line.
                         tab.view.top = same_line_column(&before, &tab.document.text, tab.view.top);
@@ -3969,11 +4307,19 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => self.command(Command::Quit),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::Resized(_) => {
+                self.remember_window();
                 self.dirty_session();
                 self.redraw()
             }
-            WindowEvent::Moved(_) => self.dirty_session(),
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.dirty_session();
+                self.redraw()
+            }
+            WindowEvent::Moved(_) => {
+                self.remember_window();
+                self.dirty_session();
+            }
             WindowEvent::ThemeChanged(theme) => {
                 self.system_light = theme == Theme::Light;
                 self.settings.system_light = self.system_light;
@@ -4097,7 +4443,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.redraw();
             }
-            WindowEvent::DroppedFile(path) => self.open_absolute(path),
+            // Opened in `about_to_wait`, together with the other files of the drop.
+            WindowEvent::DroppedFile(path) => self.dropped.push(path),
             WindowEvent::Focused(false) => {
                 self.drag = None;
                 self.modifiers = ModifiersState::empty();
