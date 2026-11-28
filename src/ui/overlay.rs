@@ -26,7 +26,7 @@ pub enum Kind {
 #[derive(Clone)]
 pub enum Action {
     Command(Command),
-    File(PathBuf, usize),
+    File(PathBuf),
     Heading(usize),
     Match(Match),
     Folder(PathBuf),
