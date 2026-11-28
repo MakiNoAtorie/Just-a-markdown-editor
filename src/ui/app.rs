@@ -56,7 +56,8 @@ pub enum UserEvent {
     Changed(u64, PathBuf),
     External(u64, u64, u64, Rope),
     Listed(u64, PathBuf, Vec<Entry>),
-    Files(u64, Arc<Vec<PathBuf>>),
+    /// Workspace generation, the indexed files, and a status note when the walk stopped early.
+    Files(u64, Arc<Vec<PathBuf>>, Option<String>),
     Rows(u64, Vec<Row>),
     /// Settings, session, and the settings.toml error if the file was rejected.
     Config(Settings, Option<Session>, Option<String>),
@@ -101,12 +102,13 @@ impl FileOp {
             FileOp::Create(_) | FileOp::CreateFolder(_) => false,
         }
     }
-    /// The path under which the open tabs are after the operation: the new path of a
-    /// renamed file, and the old path when the rename failed or the file was deleted.
+    /// The path of the open tabs to check against the disk after the operation: the new path
+    /// of a renamed file, and the old path when the rename or delete failed. After a delete
+    /// the files are gone, so there is nothing to check.
     fn tabs_path(&self, succeeded: bool) -> Option<&Path> {
         match self {
             FileOp::Rename(old, new) => Some(if succeeded { new } else { old }),
-            FileOp::Delete(target) => Some(target),
+            FileOp::Delete(target) => (!succeeded).then_some(target.as_path()),
             FileOp::Create(_) | FileOp::CreateFolder(_) => None,
         }
     }
@@ -493,7 +495,7 @@ mod helper_tests {
         assert_eq!(rename.tabs_path(true), Some(Path::new("b")));
         assert_eq!(rename.tabs_path(false), Some(Path::new("a")));
         let delete = FileOp::Delete("a".into());
-        assert_eq!(delete.tabs_path(true), Some(Path::new("a")));
+        assert_eq!(delete.tabs_path(true), None);
         assert_eq!(delete.tabs_path(false), Some(Path::new("a")));
         assert_eq!(FileOp::Create("a".into()).tabs_path(true), None);
         assert!(rename.changes_existing() && delete.changes_existing());
@@ -870,12 +872,10 @@ impl App {
             std::thread::spawn(move || {
                 // A file opened from a drive root or a user folder makes that folder the
                 // workspace, so the walk is bounded and the status bar says when it stopped early.
+                // The note goes with the files, so a walk of an earlier workspace shows no note.
                 let index = workspace::index_within(&storage, &workspace::IndexLimits::default());
                 let note = index.note();
-                let _ = proxy.send_event(UserEvent::Files(generation, Arc::new(index.files)));
-                if let Some(note) = note {
-                    let _ = proxy.send_event(UserEvent::Error(note));
-                }
+                let _ = proxy.send_event(UserEvent::Files(generation, Arc::new(index.files), note));
             });
         }
     }
@@ -953,7 +953,7 @@ impl App {
                 let known = |path: &PathBuf| files.binary_search(path).is_ok() && storage.is_file(path);
                 if !paths.iter().all(known) {
                     let files = workspace::index(&*storage);
-                    let _ = proxy.send_event(UserEvent::Files(generation, Arc::new(files)));
+                    let _ = proxy.send_event(UserEvent::Files(generation, Arc::new(files), None));
                 }
             });
         }
@@ -1226,7 +1226,8 @@ impl App {
         }
     }
     fn save(&mut self, id: u64, save_as: bool) {
-        if self.in_operation(id) {
+        // Save as writes to the chosen path, so its dialog can open while the operation runs.
+        if !save_as && self.in_operation(id) {
             // A save now would write the old file again. The `Operation` event saves the tab.
             self.waiting_saves.insert(id);
             if let Some(tab) = self.tabs.get_mut(&id) {
@@ -4093,6 +4094,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.renderer = CpuRenderer::default();
                 self.widths.clear();
                 self.invalidate_text();
+                // The same font names can now have other glyphs, so rows start at other places.
+                for tab in self.tabs.values_mut() {
+                    tab.view.fonts_changed();
+                }
             }
             UserEvent::Watched(generation, watcher) if generation == self.generation => {
                 self.watcher = Some(watcher)
@@ -4131,8 +4136,11 @@ impl ApplicationHandler<UserEvent> for App {
                 let now = Instant::now();
                 self.tab_changes.get_or_insert_with(|| TabChanges::new(now)).add(id, now);
             }
-            UserEvent::Files(generation, files) if generation == self.generation => {
+            UserEvent::Files(generation, files, note) if generation == self.generation => {
                 self.files = files;
+                if let Some(note) = note {
+                    self.status = note;
+                }
                 if self
                     .overlay
                     .as_ref()

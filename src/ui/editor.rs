@@ -459,6 +459,11 @@ impl EditorView {
         self.clear_cache();
         self.forget_rows();
     }
+    /// Called when the font database changed. The font names stay the same, but the rows can
+    /// start at other places, so the next fill drops the row starts like after a font change.
+    pub fn fonts_changed(&mut self) {
+        self.layout_key = None;
+    }
     /// Drops the state that depends on where rows start.
     fn forget_rows(&mut self) {
         self.history.clear();
@@ -1809,6 +1814,14 @@ mod tests {
             // A new width makes other rows, so the history of row starts goes.
             view.scroll(&doc, 3);
             rect.width = 500;
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert!(view.history.is_empty());
+            // New fonts with the same names make other rows too.
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            view.scroll(&doc, 3);
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert!(!view.history.is_empty());
+            view.fonts_changed();
             view.layout(&doc, &blocks, &settings, fonts, rect);
             assert!(view.history.is_empty());
             // A reload resets everything.
