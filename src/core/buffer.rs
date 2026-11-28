@@ -71,21 +71,43 @@ impl LineEdit {
     }
     /// The edit that changes `before` into `after`, from the lines that are the same at the
     /// start and at the end of both texts. Used when a text is replaced as a whole.
+    ///
+    /// It runs on the UI thread when a file is loaded again, so it compares bytes chunk by
+    /// chunk instead of line by line, which is many times faster on a large file.
     pub fn between(before: &Rope, after: &Rope) -> Self {
         let (old, new) = (before.len_lines(), after.len_lines());
-        let same_start = before.lines().zip(after.lines()).take_while(|(a, b)| a == b).count();
-        let room = old.min(new) - same_start;
-        let same_end = before
-            .lines_at(old)
-            .reversed()
-            .zip(after.lines_at(new).reversed())
-            .take(room)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let delta = new as isize - old as isize;
+        let prefix = same_bytes(before.chunks(), after.chunks(), false, usize::MAX);
+        if prefix == before.len_bytes() && prefix == after.len_bytes() {
+            return Self { start: old, end: old, delta };
+        }
+        // The bytes before `prefix` are the same, so it is in the same char in both texts.
+        // A line is the same when it ends before that char in both texts: "a\r" and
+        // "a\r\n" are different lines.
+        let first_change = before.byte_to_char(prefix);
+        let same_start = before.char_to_line(first_change).min(after.char_to_line(first_change));
+        // The same lines at the end must not use the lines that are the same at the start.
+        let room = before.len_bytes().min(after.len_bytes()) - before.line_to_byte(same_start);
+        let suffix = same_bytes(end_chunks(before), end_chunks(after), true, room);
+        // The lines that start in the same end. Lines that start after its first char start
+        // there in both texts, but a line start at that char depends on the char before it.
+        let lines_in_suffix = |text: &Rope| {
+            let at = text.len_bytes() - suffix;
+            let mut first = text.byte_to_char(at);
+            if text.char_to_byte(first) < at {
+                first += 1;
+            }
+            let line = text.char_to_line(first);
+            let whole = if text.line_to_char(line) == first { line } else { line + 1 };
+            text.len_lines() - whole
+        };
+        let same_end = lines_in_suffix(before)
+            .min(lines_in_suffix(after))
+            .min(old.min(new) - same_start);
         Self {
             start: same_start,
             end: old - same_end,
-            delta: new as isize - old as isize,
+            delta,
         }
     }
     /// The new number of `line`, or None when the line lost its identity.
@@ -98,6 +120,59 @@ impl LineEdit {
             line.checked_add_signed(self.delta)
         }
     }
+}
+
+/// The chunks of `text` from the last one to the first one.
+fn end_chunks(text: &Rope) -> ropey::iter::Chunks<'_> {
+    text.chunks_at_byte(text.len_bytes()).0.reversed()
+}
+/// The number of bytes, at most `limit`, that two texts given as chunks have in common at
+/// their start, or at their end when the chunks come in `reversed` order.
+fn same_bytes<'a>(
+    mut a: impl Iterator<Item = &'a str>,
+    mut b: impl Iterator<Item = &'a str>,
+    reversed: bool,
+    limit: usize,
+) -> usize {
+    let (mut x, mut y): (&[u8], &[u8]) = (&[], &[]);
+    let mut same = 0;
+    while same < limit {
+        if x.is_empty() {
+            match a.next() {
+                Some(chunk) => x = chunk.as_bytes(),
+                None => break,
+            }
+            continue;
+        }
+        if y.is_empty() {
+            match b.next() {
+                Some(chunk) => y = chunk.as_bytes(),
+                None => break,
+            }
+            continue;
+        }
+        let n = x.len().min(y.len()).min(limit - same);
+        let (p, q) = if reversed {
+            (&x[x.len() - n..], &y[y.len() - n..])
+        } else {
+            (&x[..n], &y[..n])
+        };
+        if p != q {
+            let equal = if reversed {
+                p.iter().rev().zip(q.iter().rev()).take_while(|(a, b)| a == b).count()
+            } else {
+                p.iter().zip(q).take_while(|(a, b)| a == b).count()
+            };
+            return same + equal;
+        }
+        same += n;
+        if reversed {
+            (x, y) = (&x[..x.len() - n], &y[..y.len() - n]);
+        } else {
+            (x, y) = (&x[n..], &y[n..]);
+        }
+    }
+    same
 }
 
 pub struct Document {
@@ -869,6 +944,59 @@ mod tests {
         let edits = doc.take_line_edits();
         assert_eq!(edits[0], added);
         assert_eq!(edits.len(), 2);
+    }
+    #[test]
+    fn a_replaced_text_compares_bytes_like_lines() {
+        // The line by line version that `LineEdit::between` must give the same result as.
+        fn by_lines(before: &Rope, after: &Rope) -> LineEdit {
+            let (old, new) = (before.len_lines(), after.len_lines());
+            let same_start = before.lines().zip(after.lines()).take_while(|(a, b)| a == b).count();
+            let same_end = before
+                .lines_at(old)
+                .reversed()
+                .zip(after.lines_at(new).reversed())
+                .take(old.min(new) - same_start)
+                .take_while(|(a, b)| a == b)
+                .count();
+            LineEdit { start: same_start, end: old - same_end, delta: new as isize - old as isize }
+        }
+        // Line breaks of one and more chars, and chars of 1 to 3 bytes that end with the
+        // same byte (0xA9), so that a byte compare can stop in the middle of a char.
+        let parts = ["a", "b", "\n", "\r", "\r\n", "é", "©", "\u{2028}", "\u{2029}", "\u{85}"];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let text = |next: &mut dyn FnMut(usize) -> usize| {
+                (0..next(9)).map(|_| parts[next(parts.len())]).collect::<String>()
+            };
+            let base = text(&mut next);
+            let before = format!("{}{base}{}", text(&mut next), text(&mut next));
+            let after = format!("{}{base}{}", text(&mut next), text(&mut next));
+            let (before, after) = (Rope::from_str(&before), Rope::from_str(&after));
+            // The line iterator of ropey gives no reversed lines for an empty text.
+            if before.len_chars() == 0 || after.len_chars() == 0 {
+                continue;
+            }
+            assert_eq!(LineEdit::between(&before, &after), by_lines(&before, &after), "{before:?} {after:?}");
+        }
+        // Texts of many chunks.
+        let long = "# Heading\nSome text of a usual line.\r\n".repeat(20_000);
+        let before = Rope::from_str(&long);
+        for at in [0, 1, 10, long.len() / 2, long.len() - 1, long.len()] {
+            let mut after = before.clone();
+            after.insert(at, "x\n");
+            assert_eq!(LineEdit::between(&before, &after), by_lines(&before, &after));
+            assert_eq!(LineEdit::between(&after, &before), by_lines(&after, &before));
+        }
+        assert_eq!(LineEdit::between(&before, &before.clone()), by_lines(&before, &before));
+        // An empty text has one empty line, which is the same as an empty last line.
+        let empty = LineEdit::between(&Rope::new(), &Rope::from_str("a\n"));
+        assert_eq!(empty, LineEdit { start: 0, end: 0, delta: 1 });
     }
     #[test]
     fn edits_keep_unicode_and_original_endings() {

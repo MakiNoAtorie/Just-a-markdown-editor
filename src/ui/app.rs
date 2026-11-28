@@ -328,13 +328,14 @@ pub struct App {
     running: Vec<FileOp>,
     /// Tabs whose save waits for a running rename or delete.
     waiting_saves: BTreeSet<u64>,
-    /// File operation and export threads that did not send their result yet, also those of
-    /// an older workspace, whose results `running` no longer holds. Quit waits for them.
+    /// File operation, save and export threads that did not send their result yet, also
+    /// those of an older workspace, whose results `running` no longer holds, and the saves of
+    /// closed tabs. Quit waits for them.
     write_threads: usize,
-    /// Quit waits for running file operations, exports and saves. Holds the revision of each
-    /// tab when Quit was chosen, so that edits made while it waits are not lost (see
+    /// Quit waits for running file operations, exports and saves. Holds the text version of
+    /// each tab when Quit was chosen, so that edits made while it waits are not lost (see
     /// `continue_quit`), and so that autosave does not write the edits that it saw.
-    quit_waiting: Option<BTreeMap<u64, u64>>,
+    quit_waiting: Option<BTreeMap<u64, TextVersion>>,
 }
 /// Word around `pos` for double-click selection; scans at most 256 chars each way.
 fn word_bounds(text: &Rope, pos: usize) -> (usize, usize) {
@@ -484,10 +485,19 @@ fn save_dialog_text(name: &str, untitled_line: Option<&str>) -> platform::SaveDi
         },
     }
 }
-/// True when one of `tabs`, given as (id, revision, dirty), has unsaved edits that are not
-/// in `revisions`: a tab that is new or whose revision changed since then.
-fn edited_since(revisions: &BTreeMap<u64, u64>, mut tabs: impl Iterator<Item = (u64, u64, bool)>) -> bool {
-    tabs.any(|(id, revision, dirty)| dirty && revisions.get(&id) != Some(&revision))
+/// The document id and the revision of a tab text. A text loaded from disk again starts at
+/// revision 0 with a new document id, so a revision alone can come back with other edits.
+type TextVersion = (u64, u64);
+fn text_version(tab: &Tab) -> TextVersion {
+    (tab.document.id, tab.document.revision)
+}
+/// True when one of `tabs`, given as (id, version, dirty), has unsaved edits that are not
+/// in `versions`: a tab that is new or whose text changed since then.
+fn edited_since(
+    versions: &BTreeMap<u64, TextVersion>,
+    mut tabs: impl Iterator<Item = (u64, TextVersion, bool)>,
+) -> bool {
+    tabs.any(|(id, version, dirty)| dirty && versions.get(&id) != Some(&version))
 }
 /// Writes `text` as HTML next to the Markdown file `path` and returns a status note.
 fn export_html(storage: &LocalStorage, path: &Path, text: &Rope) -> String {
@@ -536,10 +546,10 @@ fn shift_folds(folded: &mut BTreeSet<(u64, usize)>, id: u64, edits: &[LineEdit])
 fn shift_line(line: usize, edits: &[LineEdit]) -> usize {
     edits.iter().fold(line, |line, edit| edit.map(line).unwrap_or(edit.start))
 }
-/// True when a waiting quit saw tab `id` at `revision` (see `App::quit_waiting`). The user
+/// True when a waiting quit saw tab `id` at `version` (see `App::quit_waiting`). The user
 /// saved or discarded these edits when choosing Quit, so autosave must not write them.
-fn seen_at_quit(quit_waiting: Option<&BTreeMap<u64, u64>>, id: u64, revision: u64) -> bool {
-    quit_waiting.is_some_and(|revisions| revisions.get(&id) == Some(&revision))
+fn seen_at_quit(quit_waiting: Option<&BTreeMap<u64, TextVersion>>, id: u64, version: TextVersion) -> bool {
+    quit_waiting.is_some_and(|versions| versions.get(&id) == Some(&version))
 }
 /// File events of tabs outside the workspace. A save or a copy gives many events, so the
 /// file is read once, when the events stop (like `workspace::ChangeBatch`).
@@ -615,18 +625,22 @@ mod helper_tests {
     }
     #[test]
     fn a_waiting_quit_asks_again_only_for_newer_edits() {
-        let revisions = BTreeMap::from([(1, 5), (2, 7)]);
-        // The same revisions, dirty or not, were seen at Quit.
-        assert!(!edited_since(&revisions, [(1, 5, true), (2, 7, false)].into_iter()));
+        let versions = BTreeMap::from([(1, (10, 5)), (2, (20, 7))]);
+        // The same versions, dirty or not, were seen at Quit.
+        assert!(!edited_since(&versions, [(1, (10, 5), true), (2, (20, 7), false)].into_iter()));
         // A clean tab can change (a reload from disk) without unsaved edits.
-        assert!(!edited_since(&revisions, [(1, 6, false), (3, 0, false)].into_iter()));
-        assert!(edited_since(&revisions, [(1, 6, true)].into_iter()));
-        assert!(edited_since(&revisions, [(3, 1, true)].into_iter()));
+        assert!(!edited_since(&versions, [(1, (10, 6), false), (3, (30, 0), false)].into_iter()));
+        assert!(edited_since(&versions, [(1, (10, 6), true)].into_iter()));
+        assert!(edited_since(&versions, [(3, (30, 1), true)].into_iter()));
+        // A text loaded from disk again counts its revisions from 0, so new edits can have
+        // the revision that the quit saw. They are new edits all the same.
+        assert!(edited_since(&versions, [(1, (11, 5), true)].into_iter()));
         // Autosave does not write the edits that the quit saw (they can be discarded edits).
-        assert!(seen_at_quit(Some(&revisions), 1, 5));
-        assert!(!seen_at_quit(Some(&revisions), 1, 6));
-        assert!(!seen_at_quit(Some(&revisions), 3, 0));
-        assert!(!seen_at_quit(None, 1, 5));
+        assert!(seen_at_quit(Some(&versions), 1, (10, 5)));
+        assert!(!seen_at_quit(Some(&versions), 1, (10, 6)));
+        assert!(!seen_at_quit(Some(&versions), 1, (11, 5)));
+        assert!(!seen_at_quit(Some(&versions), 3, (30, 0)));
+        assert!(!seen_at_quit(None, 1, (10, 5)));
     }
     #[test]
     fn html_export_writes_once_and_reports() {
@@ -1590,22 +1604,27 @@ impl App {
         };
         tab.saving = true;
         tab.edited = None;
+        // Quit waits for the write also when the tab is closed before it is done.
+        self.write_threads += 1;
         std::thread::spawn(move || {
-            let result = if let Some(expected) = expected {
-                match storage.write_checked(&path, &snapshot, &expected) {
-                    Ok(Some(disk)) => {
-                        let _ = proxy.send_event(UserEvent::External(id, epoch, revision, disk));
-                        Err(
-                            "Changed on disk: Ctrl+S keeps edits · Ctrl+R loads the disk version"
-                                .into(),
-                        )
+            // The event must come also after a panic: a quit waits for it.
+            let write = || {
+                if let Some(expected) = expected {
+                    match storage.write_checked(&path, &snapshot, &expected) {
+                        Ok(Some(disk)) => {
+                            let _ = proxy.send_event(UserEvent::External(id, epoch, revision, disk));
+                            Err("Changed on disk: Ctrl+S keeps edits · Ctrl+R loads the disk version"
+                                .into())
+                        }
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error.to_string()),
                     }
-                    Ok(None) => Ok(()),
-                    Err(error) => Err(error.to_string()),
+                } else {
+                    storage.write(&path, &snapshot).map_err(|e| e.to_string())
                 }
-            } else {
-                storage.write(&path, &snapshot).map_err(|e| e.to_string())
             };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write))
+                .unwrap_or_else(|_| Err("The save stopped because of an error.".into()));
             let _ = proxy.send_event(UserEvent::Saved(id, epoch, revision, snapshot, result));
         });
     }
@@ -2291,6 +2310,12 @@ impl App {
                     .map(|(id, _)| *id)
                     .collect(),
             };
+            // Autosave can save all edits while the question is open. Then no Saved event
+            // comes to continue the action, so it continues now.
+            if ids.is_empty() {
+                self.unsaved(kind, true);
+                return;
+            }
             // save() sends no Saved event for these tabs, so the dialog would wait forever.
             if let Some(tab) = ids
                 .iter()
@@ -2339,8 +2364,8 @@ impl App {
             self.persist_session(true);
             return;
         }
-        let revisions = self.tabs.iter().map(|(&id, tab)| (id, tab.document.revision)).collect();
-        self.quit_waiting = Some(revisions);
+        let versions = self.tabs.iter().map(|(&id, tab)| (id, text_version(tab))).collect();
+        self.quit_waiting = Some(versions);
         self.status = "Closing when the file operations and saves are done. Quit again to close now.".into();
         self.redraw();
     }
@@ -2350,18 +2375,18 @@ impl App {
         if self.quit_waiting.is_none() || self.file_work_running() {
             return;
         }
-        let revisions = self.quit_waiting.take().unwrap_or_default();
-        if self.edited_since_quit(&revisions) {
+        let versions = self.quit_waiting.take().unwrap_or_default();
+        if self.edited_since_quit(&versions) {
             self.status = "A document changed while closing waited.".into();
             self.show(Kind::Quit);
         } else {
             self.persist_session(true);
         }
     }
-    /// True when a tab has unsaved edits that are newer than `revisions` (see `quit_waiting`).
-    fn edited_since_quit(&self, revisions: &BTreeMap<u64, u64>) -> bool {
-        let tabs = self.tabs.iter().map(|(&id, tab)| (id, tab.document.revision, tab.document.dirty()));
-        edited_since(revisions, tabs)
+    /// True when a tab has unsaved edits that are newer than `versions` (see `quit_waiting`).
+    fn edited_since_quit(&self, versions: &BTreeMap<u64, TextVersion>) -> bool {
+        let tabs = self.tabs.iter().map(|(&id, tab)| (id, text_version(tab), tab.document.dirty()));
+        edited_since(versions, tabs)
     }
     /// While Close, Quit or Change workspace waits for saves: opens the Save as dialog for the
     /// next untitled tab with edits, unless a Save as dialog is open already.
@@ -3514,7 +3539,7 @@ impl App {
         let mut save = Vec::new();
         if self.settings.autosave {
             for (&id, tab) in &self.tabs {
-                if !seen_at_quit(self.quit_waiting.as_ref(), id, tab.document.revision)
+                if !seen_at_quit(self.quit_waiting.as_ref(), id, text_version(tab))
                     && !tab.loading
                     && !tab.failed
                     && !tab.saving
@@ -4260,8 +4285,9 @@ impl ApplicationHandler<UserEvent> for App {
         self.autosave(event_loop);
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        // Each file operation or export thread sends one result, also for an older workspace.
-        if matches!(event, UserEvent::Operation(..) | UserEvent::Exported(_)) {
+        // Each file operation, save or export thread sends one result, also for an older
+        // workspace or a closed tab.
+        if matches!(event, UserEvent::Operation(..) | UserEvent::Saved(..) | UserEvent::Exported(_)) {
             self.write_threads = self.write_threads.saturating_sub(1);
         }
         match event {
@@ -4449,6 +4475,12 @@ impl ApplicationHandler<UserEvent> for App {
                         if self.outline_tab == Some(id) {
                             self.outline_top = shift_line(self.outline_top, &edits);
                         }
+                        // The heading search rows hold lines of the old index, and the edits
+                        // that move them are taken now: search the new index.
+                        let headings = self.overlay.as_ref().is_some_and(|o| o.kind == Kind::Headings);
+                        if headings && !edits.is_empty() && self.active_id() == Some(id) {
+                            self.refresh_overlay();
+                        }
                     }
                 }
             }
@@ -4477,6 +4509,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 Err(error) => self.status = error,
             },
+            // A watcher of an older start. Stopping it can wait for its thread.
+            UserEvent::Watched(_, Ok(watcher)) => {
+                std::thread::spawn(move || drop(watcher));
+            }
             UserEvent::Changed(generation, path) if generation == self.generation => {
                 // One save or one git checkout gives many events: collect them and refresh
                 // once, when `autosave` finds the batch due.
@@ -4502,8 +4538,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.tree.insert(folder, entries);
             }
             UserEvent::TabWatched(id, watcher) => {
-                if let Some(tab) = self.tabs.get_mut(&id) {
-                    tab.watcher = Some(watcher);
+                // Stopping a watcher can wait for its thread: the old one, or this one when
+                // its tab is closed.
+                let old = match self.tabs.get_mut(&id) {
+                    Some(tab) => tab.watcher.replace(watcher),
+                    None => Some(watcher),
+                };
+                if old.is_some() {
+                    std::thread::spawn(move || drop(old));
                 }
             }
             UserEvent::TabChanged(id) => {
