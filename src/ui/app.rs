@@ -202,6 +202,8 @@ pub struct App {
     /// The tab that `outline_top` belongs to.
     outline_tab: Option<u64>,
     files: Arc<Vec<PathBuf>>,
+    /// The last index walk stopped at a limit, so it holds only part of the workspace.
+    index_partial: bool,
     show_tree: bool,
     show_outline: bool,
     tree_width: f32,
@@ -596,6 +598,7 @@ impl App {
             folded: BTreeSet::new(),
             outline_tab: None,
             files: Arc::new(Vec::new()),
+            index_partial: false,
             show_tree: true,
             show_outline: true,
             tree_width: 218.,
@@ -945,6 +948,11 @@ impl App {
             .into_iter()
             .filter(|path| workspace::may_change_index(path))
             .collect();
+        // A partial index belongs to a very large folder, where a walk takes seconds. Walking
+        // again on every change would only find the same limit, so it waits for a reopen.
+        if self.index_partial {
+            return;
+        }
         if let (false, Some(storage)) = (paths.is_empty(), self.storage.clone()) {
             let files = self.files.clone();
             let proxy = self.proxy.clone();
@@ -952,8 +960,9 @@ impl App {
             std::thread::spawn(move || {
                 let known = |path: &PathBuf| files.binary_search(path).is_ok() && storage.is_file(path);
                 if !paths.iter().all(known) {
-                    let files = workspace::index(&*storage);
-                    let _ = proxy.send_event(UserEvent::Files(generation, Arc::new(files), None));
+                    let index = workspace::index_within(&*storage, &workspace::IndexLimits::default());
+                    let note = index.note();
+                    let _ = proxy.send_event(UserEvent::Files(generation, Arc::new(index.files), note));
                 }
             });
         }
@@ -4138,6 +4147,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Files(generation, files, note) if generation == self.generation => {
                 self.files = files;
+                self.index_partial = note.is_some();
                 if let Some(note) = note {
                     self.status = note;
                 }
