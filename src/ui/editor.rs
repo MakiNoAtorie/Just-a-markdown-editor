@@ -2,7 +2,7 @@ use crate::{
     core::{
         buffer::Document,
         config::Settings,
-        markdown::{self, BlockIndex, Presentation, RowKind, Style},
+        markdown::{self, BlockIndex, Presentation, RowKind, Start, Style},
     },
     render::{self, CpuRenderer, Rect},
 };
@@ -11,7 +11,8 @@ use cosmic_text::{
     Weight, Wrap,
 };
 use ropey::Rope;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, ops::Range};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The most chars that one tile of a long line holds. A line this long or shorter is one tile.
 const CHUNK: usize = 512;
@@ -30,8 +31,8 @@ pub struct Tile {
     source: String,
     raw: bool,
     code: bool,
-    /// The code fence open before this tile, if it starts a line.
-    fence: Option<(char, usize)>,
+    /// Where the tile starts: at a line start, with the block state before it, or inside a line.
+    from: Start,
     /// Row kind and column widths this tile was asked to draw as a table.
     table: Option<(RowKind, Vec<usize>)>,
     width: f32,
@@ -79,14 +80,40 @@ impl Tile {
         source >= self.start && source <= self.start + self.preview.end
     }
 }
+/// For each char index `0..=count` of `window`, true when a grapheme cluster (a character as
+/// the user sees it, for example an emoji or a letter with combining marks) starts there.
+/// The start of `window` counts as a cluster start. Text after the first `count` chars is
+/// context, so the cluster that ends the counted chars is seen whole.
+fn grapheme_starts(window: &str, count: usize) -> Vec<bool> {
+    let mut starts = vec![false; count + 1];
+    starts[0] = true;
+    let mut at = 0;
+    for grapheme in window.graphemes(true) {
+        at += grapheme.chars().count();
+        if at > count {
+            break;
+        }
+        starts[at] = true;
+    }
+    starts
+}
+/// The cluster start at or before `at`, not below `floor` and at most 32 chars back.
+fn grapheme_floor(text: &Rope, at: usize, floor: usize) -> usize {
+    let at = at.min(text.len_chars());
+    let from = at.saturating_sub(32).max(floor.min(at));
+    let window = text.slice(from..(at + 16).min(text.len_chars())).to_string();
+    let starts = grapheme_starts(&window, at - from);
+    (0..=at - from).rev().find(|&k| starts[k]).map_or(at, |k| from + k)
+}
 /// The index just after the last space or tab in the 64 chars before `at`, not below `floor`.
-/// Returns `at` when there is none. Used to start or end a chunk at a word, not inside one.
+/// Without one, the cluster start at or before `at`. Used to start a view or a chunk at a
+/// word, not inside one, and never inside a cluster.
 fn after_space(text: &Rope, at: usize, floor: usize) -> usize {
     let low = at.saturating_sub(64).max(floor);
     (low..at)
         .rev()
-        .find(|&i| matches!(text.char(i), ' ' | '\t'))
-        .map_or(at, |i| i + 1)
+        .find(|&i| matches!(text.char(i), ' ' | '\t') && grapheme_floor(text, i + 1, i) == i + 1)
+        .map_or_else(|| grapheme_floor(text, at, floor), |i| i + 1)
 }
 /// FNV-1a hash of a few chars.
 fn window_hash(window: &[char]) -> u64 {
@@ -109,22 +136,69 @@ fn chunk_end(text: &Rope, start: usize, line_end: usize) -> usize {
     }
     // The window of the first possible cut reaches back over `start`, which is not a problem.
     let from = start + CHUNK / 2 - CUT_WINDOW;
-    let chars: Vec<char> = text.slice(from..start + CHUNK).chars().collect();
+    // A cut never splits a cluster, such as an emoji or a letter with combining marks. The
+    // clusters are found from `start`, which is a cluster start. A few chars after the last
+    // possible cut show if a cluster continues there.
+    let window = text.slice(start..(start + CHUNK + 16).min(line_end)).to_string();
+    let clusters = grapheme_starts(&window, CHUNK);
+    let chars: Vec<char> = window.chars().skip(from - start).take(start + CHUNK - from).collect();
     // Each cut is given as the count of `chars` before it.
-    let cuts = CUT_WINDOW..=chars.len();
+    let cuts = (CUT_WINDOW..=chars.len()).filter(|&k| clusters[from - start + k]);
     let score = |&k: &usize| window_hash(&chars[k - CUT_WINDOW..k]);
     let cut = cuts
         .clone()
         .filter(|&k| matches!(chars[k - 1], ' ' | '\t'))
         .max_by_key(score)
-        // No space, for example CJK text or a long URL: cut after any char.
+        // No space, for example CJK text or a long URL: cut after any cluster.
         .or_else(|| cuts.max_by_key(score))
+        // One cluster longer than the window: cut after any char.
         .unwrap_or(chars.len());
     from + cut
 }
 /// The chars just before `end`, but not before `start`.
 fn cut_tail(text: &Rope, start: usize, end: usize) -> String {
     text.slice(end.saturating_sub(CUT_TAIL).max(start)..end).to_string()
+}
+/// The char index just after line `line` of `text`, including its line break.
+fn end_of_line(text: &Rope, line: usize) -> usize {
+    if line + 1 < text.len_lines() {
+        text.line_to_char(line + 1)
+    } else {
+        text.len_chars()
+    }
+}
+/// Where the view top goes after a change from `before` to `after` that changed the lines
+/// `changed` (counted in `after`). A top above the change stays. A top after the change moves
+/// with the text. A top in the changed lines keeps its line and column, clamped to the line.
+fn top_after_edit(before: &Rope, after: &Rope, changed: Range<usize>, top: usize) -> usize {
+    let top = top.min(before.len_chars());
+    let line = before.char_to_line(top);
+    let column = top - before.line_to_char(line);
+    let delta = after.len_lines() as isize - before.len_lines() as isize;
+    // The line where the change ends, counted in `before`. The text after the change is the
+    // same in both, so the lines after this one only move by `delta`.
+    let last = (changed.end as isize - 1 - delta).max(0) as usize;
+    if line >= changed.start && line > last {
+        let line = ((line as isize + delta).max(0) as usize).min(after.len_lines() - 1);
+        return (after.line_to_char(line) + column).min(end_of_line(after, line));
+    }
+    if line >= changed.start && line == last {
+        // In the line where the change ends, a top after the change keeps the text after it.
+        let rest = end_of_line(before, line) - top;
+        let new_line = ((line as isize + delta).max(0) as usize).min(after.len_lines() - 1);
+        let new_end = end_of_line(after, new_line);
+        let start = new_end.saturating_sub(rest).max(after.line_to_char(new_line));
+        // The compare is bounded, so a long line does not make an undo slow.
+        let same = rest <= 4096
+            && new_end - start == rest
+            && before.slice(top..top + rest) == after.slice(start..new_end);
+        if same {
+            return start;
+        }
+    }
+    let line = line.min(after.len_lines() - 1);
+    let start = after.line_to_char(line);
+    grapheme_floor(after, (start + column).min(end_of_line(after, line)), start)
 }
 /// The end of the first tile when `top` is in a long line, with what is needed to find it again.
 /// Scrolling and editing keep it, so the line is cut at the same places and the text below
@@ -158,22 +232,59 @@ impl Cut {
         let moved = self
             .end
             .checked_add_signed(text.len_chars() as isize - self.len as isize);
-        // A CRLF can follow the longest cut. A tile that grew by typing gets cut again.
+        // A CRLF can follow the longest cut. A tile that grew by typing gets cut again, and so
+        // does a cut that a typed combining mark made part of a cluster.
         let limit = line_end.min(top + CHUNK + 2);
-        [Some(self.end), moved]
-            .into_iter()
-            .flatten()
-            .find(|&end| end > top && end <= limit && cut_tail(text, top, end) == self.tail)
+        [Some(self.end), moved].into_iter().flatten().find(|&end| {
+            end > top
+                && end <= limit
+                && cut_tail(text, top, end) == self.tail
+                && grapheme_floor(text, end, top) == end
+        })
     }
 }
-/// The table (or run of pipe lines that is not one) around the last line asked about.
+/// Lines walked up from a table row to find the start of its table. In a longer table, the
+/// rows further down are drawn as source.
+const TABLE_WALK: usize = 20_000;
+/// Body rows that set the column widths. Later rows use the same widths, so the columns do
+/// not change while scrolling. A later cell that is wider makes its row longer.
+const WIDTH_ROWS: usize = 1000;
+/// The run of pipe lines (a table, or lines that are not one) around the lines asked about.
 struct TableScan {
-    revision: u64,
-    /// Text length at scan time; a streamed chunk adds text without a new revision.
-    len: usize,
-    rows: std::ops::Range<usize>,
+    /// Revision, text length and block index generation at scan time. A streamed chunk adds
+    /// text without a new revision, and a block index can arrive for a revision already seen.
+    key: (u64, usize, u64),
+    /// Lines known to be in the run: from its first line to the last line asked about.
+    rows: Range<usize>,
+    /// The next line to look at for the delimiter; `usize::MAX` when the run start is unknown.
+    searched: usize,
     /// Header line, delimiter line and column widths.
     found: Option<(usize, usize, Vec<usize>)>,
+}
+/// True when `line` can be a table row: a short line with a `|` that is not code.
+fn pipe_line(doc: &Document, blocks: &BlockIndex, line: usize) -> bool {
+    if line >= doc.text.len_lines() {
+        return false;
+    }
+    let text = doc.text.line(line);
+    text.len_chars() <= CHUNK && !blocks.code_style(line) && text.chars().any(|c| c == '|')
+}
+/// Column widths from the header and the first WIDTH_ROWS body rows of a table.
+fn table_widths(doc: &Document, blocks: &BlockIndex, delimiter: usize) -> Vec<usize> {
+    let body = (delimiter + 1..).take(WIDTH_ROWS).take_while(|&l| pipe_line(doc, blocks, l));
+    let rows: Vec<String> = std::iter::once(delimiter - 1)
+        .chain(body)
+        .map(|l| doc.text.line(l).to_string())
+        .collect();
+    markdown::column_widths(rows.iter().map(String::as_str))
+}
+/// What fill depends on for row starts. When it changes, rows start at other places.
+#[derive(Clone, PartialEq)]
+struct LayoutKey {
+    width: u32,
+    size: f32,
+    fonts: (String, String),
+    markers: bool,
 }
 #[derive(Default)]
 pub struct EditorView {
@@ -196,6 +307,8 @@ pub struct EditorView {
     pub highlights: Vec<(usize, usize)>,
     /// Scroll the caret into view on the next layout, when the tiles match the text.
     reveal: bool,
+    /// The layout settings of the last fill.
+    layout_key: Option<LayoutKey>,
 }
 fn attrs<'a>(style: Style, size: f32, settings: &'a Settings) -> Attrs<'a> {
     let palette = render::theme::Palette::new(settings.light(), settings.accent_color());
@@ -275,74 +388,88 @@ fn line_starts(text: &str) -> Vec<usize> {
 }
 impl EditorView {
     /// How `line` should be drawn if it belongs to a pipe table: its role and the column widths.
+    ///
+    /// The run of pipe lines is found once, by walking up from the first line asked about, and
+    /// is then extended down as later lines are asked about. So the header, the widths and the
+    /// last row of a long table stay the same while the view scrolls through it.
     fn table_row(
         &mut self,
         doc: &Document,
         blocks: &BlockIndex,
         line: usize,
     ) -> Option<(RowKind, Vec<usize>)> {
-        let fresh = self
-            .table
-            .as_ref()
-            .is_some_and(|t| {
-                t.revision == doc.revision && t.len == doc.text.len_chars() && t.rows.contains(&line)
-            });
-        if !fresh {
-            let pipes = |l: usize| {
-                let text = doc.text.line(l);
-                (text.len_chars() <= CHUNK && !blocks.in_code(l))
-                    .then(|| text.to_string())
-                    .filter(|s| s.contains('|'))
-            };
-            pipes(line)?;
-            // ponytail: tables longer than 300 rows either side of the line get widths from a window.
+        let pipes = |l: usize| pipe_line(doc, blocks, l);
+        if !pipes(line) {
+            return None;
+        }
+        let key = (doc.revision, doc.text.len_chars(), blocks.generation());
+        let known = self.table.as_ref().is_some_and(|t| {
+            t.key == key
+                && t.rows.start <= line
+                && (line < t.rows.end
+                    || (line - t.rows.end < TABLE_WALK && (t.rows.end..line).all(pipes)))
+        });
+        if !known {
             let mut first = line;
-            while first > 0 && line - first < 300 && pipes(first - 1).is_some() {
+            while first > 0 && line - first < TABLE_WALK && pipes(first - 1) {
                 first -= 1;
             }
-            let mut last = line;
-            while last + 1 < doc.text.len_lines() && last - line < 300 && pipes(last + 1).is_some() {
-                last += 1;
-            }
-            let lines: Vec<String> = (first..=last).map(|l| pipes(l).unwrap_or_default()).collect();
-            let found = lines
-                .iter()
-                .position(|l| markdown::is_delimiter(l))
-                .filter(|&d| d > 0)
-                .map(|d| {
-                    let rows = lines.iter().enumerate();
-                    let rows = rows.filter(|&(i, _)| i + 1 >= d && i != d).map(|(_, l)| l.as_str());
-                    (first + d - 1, first + d, markdown::column_widths(rows))
-                });
+            // When the walk stops before the run start, the header is not known.
+            let complete = first == 0 || !pipes(first - 1);
             self.table = Some(TableScan {
-                revision: doc.revision,
-                len: doc.text.len_chars(),
-                rows: first..last + 1,
-                found,
+                key,
+                rows: first..line + 1,
+                searched: if complete { first + 1 } else { usize::MAX },
+                found: None,
             });
         }
-        let scan = self.table.as_ref()?;
+        let scan = self.table.as_mut()?;
+        scan.rows.end = scan.rows.end.max(line + 1);
+        // The first delimiter line of the run (not its first line) makes the line above it the
+        // header. It is looked for down to the line after `line`, which can be the delimiter.
+        while scan.found.is_none() && scan.searched <= line + 1 && pipes(scan.searched) {
+            let delimiter = scan.searched;
+            if markdown::is_delimiter(&doc.text.line(delimiter).to_string()) {
+                let widths = table_widths(doc, blocks, delimiter);
+                scan.found = Some((delimiter - 1, delimiter, widths));
+            }
+            scan.searched += 1;
+        }
         let (header, delimiter, widths) = scan.found.as_ref()?;
         let kind = match line {
             l if l < *header => return None,
             l if l == *header => RowKind::Header,
             l if l == *delimiter => RowKind::Delimiter,
-            l if l + 1 == scan.rows.end => RowKind::Last,
+            l if !pipes(l + 1) => RowKind::Last,
             _ => RowKind::Body,
         };
         Some((kind, widths.clone()))
     }
-    /// Drops the cached layout and every state that belongs to the old text.
-    /// Called after a settings change and when the Document is replaced, for example by a reload.
-    /// A new Document starts again at revision 0, so revision keys alone cannot see the change.
+    /// Drops the cached layout, for example after a settings change. The scroll state stays,
+    /// so the view does not move; `fill` drops it when the width or the fonts changed.
     pub fn clear_cache(&mut self) {
         self.tiles.clear();
         self.cache.clear();
         self.table = None;
+    }
+    /// Drops the cached layout and every state that belongs to the old text. Called when the
+    /// Document is replaced, for example by a reload. A new Document starts again at
+    /// revision 0, so revision keys alone cannot see the change.
+    pub fn reset(&mut self) {
+        self.clear_cache();
+        self.forget_rows();
+    }
+    /// Drops the state that depends on where rows start.
+    fn forget_rows(&mut self) {
         self.history.clear();
         self.cut = Cut::default();
         self.vertical = None;
         self.desired_x = None;
+    }
+    /// Keeps `top` on the same text after an undo, a redo or a reload. `before` is the text
+    /// before the change, and `changed` the changed lines in the new text (`Document::changed`).
+    pub fn follow_edit(&mut self, before: &Rope, after: &Rope, changed: Range<usize>) {
+        self.top = top_after_edit(before, after, changed, self.top);
     }
     /// The tile that draws the caret for `cursor`.
     /// A caret at a tile boundary is also at the end of the previous tile. The later tile wins:
@@ -396,6 +523,7 @@ impl EditorView {
             }
         }
     }
+    /// Lays out tiles from `top` until the pane is full.
     fn fill(
         &mut self,
         doc: &Document,
@@ -404,15 +532,47 @@ impl EditorView {
         fonts: &mut FontSystem,
         rect: Rect,
     ) {
+        self.fill_to(doc, blocks, settings, fonts, rect, None);
+    }
+    /// Lays out tiles from `top`: until the pane is full, or with `stop`, until the tiles reach
+    /// that char index. Returns the height of the tiles.
+    fn fill_to(
+        &mut self,
+        doc: &Document,
+        blocks: &BlockIndex,
+        settings: &Settings,
+        fonts: &mut FontSystem,
+        rect: Rect,
+        stop: Option<usize>,
+    ) -> f32 {
         self.palette =
             render::theme::Palette::new(settings.light(), settings.accent_color());
         self.rect = Some(rect);
+        let key = LayoutKey {
+            width: rect.width,
+            size: settings.font_size,
+            fonts: (settings.editor_font.clone(), settings.code_font.clone()),
+            markers: settings.show_markers,
+        };
+        if self.layout_key.as_ref() != Some(&key) {
+            // Rows now start at other places, so the earlier row starts are of no use. The
+            // long-line cut depends only on the text, so it stays.
+            self.history.clear();
+            self.vertical = None;
+            self.desired_x = None;
+            self.layout_key = Some(key);
+        }
         self.cache.extend(self.tiles.drain(..));
         let cursor_line = doc.text.char_to_line(doc.cursor);
         let top = self.top.min(doc.text.len_chars());
+        let bottom = match stop {
+            Some(_) => f32::INFINITY,
+            None => rect.height as f32 + settings.font_size * 2.0,
+        };
+        let stop = stop.unwrap_or(usize::MAX);
         let mut start = top;
         let mut y = 0.0;
-        while y < rect.height as f32 + settings.font_size * 2.0 {
+        while y < bottom && start < stop {
             let line = doc.text.char_to_line(start);
             let line_start = doc.text.line_to_char(line);
             let line_end = if line + 1 < doc.text.len_lines() {
@@ -432,18 +592,13 @@ impl EditorView {
             }
             let source = doc.text.slice(start..end).to_string();
             let raw = settings.show_markers || line == cursor_line;
-            let code = blocks.in_code(line)
-                || (start > line_start
-                    && doc
-                        .text
-                        .slice(line_start..(line_start + 3).min(line_end))
-                        .to_string()
-                        .starts_with("```"));
-            // Only a tile that starts a line knows which fence is open before it.
-            let fence = if start == line_start {
-                blocks.lines.get(line).and_then(|block| block.before)
+            // A later chunk of a fence line is code too.
+            let code = blocks.in_code(line) || (start > line_start && blocks.code_style(line));
+            // Only a tile that starts a line has block markers, and the state before it.
+            let from = if start == line_start {
+                Start::Line(blocks.lines.get(line).map(|block| block.before).unwrap_or_default())
             } else {
-                None
+                Start::Inside { code }
             };
             let width = rect.width as f32;
             let row = if !raw && !code && start == line_start && end == line_end {
@@ -455,7 +610,7 @@ impl EditorView {
                 tile.source == source
                     && tile.raw == raw
                     && tile.code == code
-                    && tile.fence == fence
+                    && tile.from == from
                     && tile.table == row
                     && tile.width == width
                     && tile.size == settings.font_size
@@ -464,14 +619,8 @@ impl EditorView {
                 self.cache.remove(index).unwrap()
             } else {
                 let flowing = |fonts: &mut FontSystem| {
-                    let preview = markdown::present_in(
-                        &source,
-                        0,
-                        if raw { Some(0) } else { None },
-                        settings.show_markers,
-                        code,
-                        fence,
-                    );
+                    let cursor = if raw { Some(0) } else { None };
+                    let preview = markdown::present_in(&source, 0, cursor, settings.show_markers, from);
                     let buffer = shape(&preview, Wrap::WordOrGlyph, width, settings, fonts);
                     (preview, buffer)
                 };
@@ -508,7 +657,7 @@ impl EditorView {
                     source,
                     raw,
                     code,
-                    fence,
+                    from,
                     table: row,
                     width,
                     size: settings.font_size,
@@ -539,6 +688,7 @@ impl EditorView {
         while self.cache.len() > 128 {
             self.cache.pop_front();
         }
+        y
     }
     pub fn paint(&mut self, doc: &Document, fonts: &mut FontSystem, renderer: &mut CpuRenderer) {
         let Some(rect) = self.rect else {
@@ -798,6 +948,124 @@ impl EditorView {
         doc.select(if down { doc.text.len_chars() } else { 0 }, extend);
         self.vertical = Some((doc.cursor, doc.revision));
     }
+    /// PageDown and PageUp: scrolls by the pane height less one row, and keeps the caret on the
+    /// same row of the pane, in the same column. When the view cannot move, the caret goes to
+    /// the start or the end of the text.
+    pub fn page(
+        &mut self,
+        doc: &mut Document,
+        blocks: &BlockIndex,
+        settings: &Settings,
+        fonts: &mut FontSystem,
+        down: bool,
+        extend: bool,
+    ) {
+        let Some(rect) = self.rect else {
+            return;
+        };
+        // The column sticks across consecutive vertical moves.
+        if self.vertical != Some((doc.cursor, doc.revision)) {
+            self.desired_x = None;
+        }
+        self.layout(doc, blocks, settings, fonts, rect);
+        let shown = |(_, y): (f32, f32)| (0. ..rect.height as f32).contains(&y);
+        if !self.caret(doc.cursor).is_some_and(shown) {
+            // The caret is off screen: show it first, then page from it.
+            self.ensure_cursor();
+            self.layout(doc, blocks, settings, fonts, rect);
+        }
+        let Some((x, y)) = self.caret(doc.cursor) else {
+            return;
+        };
+        let x = *self.desired_x.get_or_insert(x as i32);
+        let row = settings.font_size * 1.65;
+        let page = (rect.height as f32 - row).max(row);
+        let top = self.top;
+        if down {
+            // The last row that starts within a page below the top becomes the top row.
+            let rows = self.rows();
+            let within = rows.iter().skip(1).take_while(|&&(.., row_y)| row_y <= page + 0.5);
+            self.scroll(doc, within.count().max(1) as i32);
+        } else {
+            self.page_up(doc, blocks, settings, fonts, rect, page);
+        }
+        if self.top == top {
+            doc.select(if down { doc.text.len_chars() } else { 0 }, extend);
+        } else {
+            // No typewriter centering here: the caret row must stay where it is.
+            self.fill(doc, blocks, settings, fonts, rect);
+            if let Some(source) = self.hit(rect.x as f32 + x as f32, rect.y as f32 + y + 1.) {
+                doc.select(source, extend);
+            }
+        }
+        self.vertical = Some((doc.cursor, doc.revision));
+    }
+    /// Moves `top` up by the rows that fit in `page` pixels. The text above the view is laid
+    /// out from a line start, so the new top is a real row start, like the scroll history has.
+    fn page_up(
+        &mut self,
+        doc: &Document,
+        blocks: &BlockIndex,
+        settings: &Settings,
+        fonts: &mut FontSystem,
+        rect: Rect,
+        page: f32,
+    ) {
+        let top = self.top.min(doc.text.len_chars());
+        if top == 0 {
+            return;
+        }
+        // Each line is at least one row, so this many lines hold a page of rows.
+        let lines = (page / (settings.font_size * 1.65)).ceil() as usize + 1;
+        let line = doc.text.char_to_line(top);
+        let mut from = doc.text.line_to_char(line.saturating_sub(lines));
+        // In a long line, start at a word in it, so only about a page of text is laid out.
+        let budget = lines * CHUNK;
+        if top - from > budget {
+            from = after_space(&doc.text, top - budget, from);
+        }
+        let (old_top, old_cut) = (self.top, self.cut.clone());
+        self.top = from;
+        let height = self.fill_to(doc, blocks, settings, fonts, rect, Some(top));
+        let rows = self.rows();
+        let top_y = rows.iter().find(|r| r.0 >= top).map_or(height, |r| r.2);
+        let above = rows.iter().filter(|r| r.0 < top);
+        // The highest row that is at most a page above the old top, or else the row just above.
+        let target = above.clone().find(|r| top_y - r.2 <= page + 0.5).or_else(|| above.last());
+        match target.copied() {
+            Some((start, end, _)) => {
+                self.top = start;
+                self.cut = Cut::new(&doc.text, start, end);
+                self.history.clear();
+                self.scrolled = (start, doc.revision, doc.text.len_chars());
+            }
+            None => {
+                self.top = old_top;
+                self.cut = old_cut;
+            }
+        }
+    }
+    /// The rows of the tiles in order: the char index where each starts, the end of its tile,
+    /// and its top relative to the first tile.
+    fn rows(&self) -> Vec<(usize, usize, f32)> {
+        let first_y = self.tiles.first().map_or(0., |t| t.y);
+        let mut rows = Vec::new();
+        for tile in &self.tiles {
+            for run in tile.buffer.layout_runs() {
+                let byte = tile.line_bytes[run.line_i] + run.glyphs.first().map_or(0, |g| g.start);
+                let start = if run.line_top == 0. {
+                    tile.start
+                } else {
+                    tile.start + tile.preview.source_at(byte)
+                };
+                rows.push((start, tile.end, tile.y + run.line_top - first_y));
+            }
+        }
+        // An empty last row of a tile starts where the next tile starts; keep the next tile.
+        rows.sort_unstable_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+        rows.dedup_by_key(|&mut (start, ..)| start);
+        rows
+    }
     pub fn scroll(&mut self, doc: &Document, rows: i32) {
         let len = doc.text.len_chars();
         // `top` can be past the end: the text got shorter, or a restored file is still loading.
@@ -808,25 +1076,9 @@ impl EditorView {
         if rows > 0 {
             // Row starts, each with the end of its tile. The next fill ends the first tile
             // there, so a long line keeps its cuts and the rows below the new top stay.
-            let mut starts = Vec::new();
-            for tile in &self.tiles {
-                for run in tile.buffer.layout_runs() {
-                    let byte =
-                        tile.line_bytes[run.line_i] + run.glyphs.first().map_or(0, |g| g.start);
-                    let start = if run.line_top == 0. {
-                        tile.start
-                    } else {
-                        tile.start + tile.preview.source_at(byte)
-                    };
-                    starts.push((start, tile.end));
-                }
-            }
-            // An empty last row of a tile starts where the next tile starts; keep the next tile.
-            starts.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
-            starts.dedup_by_key(|&mut (start, _)| start);
             // The tiles can be from the frame before an edit that made the text shorter.
-            let starts = starts.into_iter().skip(1).take(rows as usize);
-            for (start, end) in starts.filter(|&(start, _)| start <= len) {
+            let starts = self.rows().into_iter().skip(1).take(rows as usize);
+            for (start, end, _) in starts.filter(|&(start, ..)| start <= len) {
                 let cut = std::mem::replace(&mut self.cut, Cut::new(&doc.text, start, end));
                 // A cut for another top (the app moved `top`) is not kept.
                 let top = self.top;
@@ -1430,5 +1682,256 @@ mod tests {
             view.layout(&doc, &blocks, &settings, fonts, rect);
             assert!(view.caret(doc.cursor).is_some());
         });
+    }
+    #[test]
+    fn later_chunks_of_a_long_line_are_inline_text() {
+        // Every cut is after a space, and each space is followed by a block marker.
+        let tokens = ["#", "-", ">", "1.", "+"];
+        let long: String = (0..700).map(|i| format!("{} ", tokens[i % tokens.len()])).collect();
+        let text = format!("x {long}\nend");
+        let (doc, blocks, settings, mut view, mut rect) = view_of(&text, text.chars().count());
+        rect.width = 20000;
+        FONTS.with(|fonts| view.layout(&doc, &blocks, &settings, &mut fonts.borrow_mut(), rect));
+        assert!(view.tiles.len() >= 4);
+        for tile in view.tiles.iter().filter(|t| t.from != Start::Line(Default::default())) {
+            // The markers stay as text: no heading, list layout or quote bar.
+            // The parser drops the spaces at the end of a line.
+            assert_eq!(tile.preview.text.trim_end(), tile.source.trim_end(), "{:?}", tile.source);
+            assert!(!tile.preview.quote);
+            assert!(tile.preview.spans.iter().all(|s| s.style.heading == 0 && !s.style.dim));
+        }
+    }
+    /// The char indexes where grapheme clusters start in `text`.
+    fn cluster_starts(text: &str) -> Vec<usize> {
+        let mut at = 0;
+        let mut starts = vec![0];
+        for grapheme in text.graphemes(true) {
+            at += grapheme.chars().count();
+            starts.push(at);
+        }
+        starts
+    }
+    #[test]
+    fn long_lines_are_never_cut_inside_a_cluster() {
+        let lines = [
+            "e\u{301}".repeat(700),
+            "👨‍👩‍👧‍👦".repeat(200),
+            // A combining mark after a space joins the space.
+            "a \u{301}".repeat(500),
+            format!("x{}", "🇩🇪".repeat(500)),
+            "한국어 텍스트 ".repeat(150),
+        ];
+        for line in lines {
+            let text = format!("{line}\r\nend");
+            let (mut doc, blocks, settings, mut view, rect) = view_of(&text, 0);
+            FONTS.with(|fonts| {
+                let fonts = &mut fonts.borrow_mut();
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                assert!(view.tiles.len() >= 3, "{line:.20}");
+                let starts = cluster_starts(&text);
+                for tile in &view.tiles {
+                    assert!(starts.contains(&tile.start), "{line:.20}: cut at {}", tile.start);
+                }
+                // A combining mark typed just after a cut makes the cut part of a cluster.
+                let cut = view.tiles[1].start;
+                doc.select(cut, false);
+                doc.insert("\u{301}");
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                assert_tiles_cover(&view, &doc);
+                let starts = cluster_starts(&doc.text.to_string());
+                for tile in &view.tiles {
+                    assert!(starts.contains(&tile.start), "{line:.20}: cut at {} after typing", tile.start);
+                }
+            });
+        }
+    }
+    /// The row kind and widths of each tile of `text` with the view top at `top_line`.
+    fn table_rows(text: &str, top_line: usize, blocks: &BlockIndex) -> Vec<Option<(RowKind, Vec<usize>)>> {
+        let (doc, _, settings, mut view, rect) = view_of(text, text.len());
+        view.top = doc.text.line_to_char(top_line);
+        FONTS.with(|fonts| view.layout(&doc, blocks, &settings, &mut fonts.borrow_mut(), rect));
+        view.tiles.iter().map(|t| t.table.clone()).collect()
+    }
+    #[test]
+    fn a_long_table_keeps_its_rows_and_widths_while_scrolling() {
+        use RowKind::*;
+        let mut text = String::from("intro\n\n| name | n |\n|---|---|\n");
+        for i in 0..1500 {
+            text.push_str(&format!("| row {i} | {i} |\n"));
+        }
+        text.push_str("\nend");
+        let (doc, blocks, ..) = view_of(&text, 0);
+        let widths = table_rows(&text, 2, &blocks)[0].clone().unwrap().1;
+        assert_eq!(table_rows(&text, 2, &blocks)[..2], [Some((Header, widths.clone())), Some((Delimiter, widths.clone()))]);
+        // Rows far from the header are still body rows, with the same widths.
+        for top in [400, 900, 1300] {
+            let rows = table_rows(&text, top, &blocks);
+            assert!(rows.iter().all(|r| r == &Some((Body, widths.clone()))), "top line {top}");
+        }
+        // Only the real last row gets the bottom rule.
+        let last = doc.text.len_lines() - 3;
+        let rows = table_rows(&text, last - 5, &blocks);
+        assert_eq!(rows[3..6], [Some((Body, widths.clone())), Some((Body, widths.clone())), Some((Last, widths))]);
+        assert_eq!(rows[6], None);
+    }
+    #[test]
+    fn a_block_index_for_the_same_revision_gets_a_new_table_scan() {
+        // Before the index arrives, the fence line looks like a body row and widens column 1.
+        let text = "| a | b |\n|---|---|\n```|x\n| 1234567 | 2 |\n```\nend";
+        let (doc, blocks, settings, mut view, rect) = view_of(text, text.len());
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &BlockIndex::default(), &settings, fonts, rect);
+            assert_eq!(view.tiles[0].table, Some((RowKind::Header, vec![7, 3])));
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert_eq!(view.tiles[0].table, Some((RowKind::Header, vec![3, 3])));
+        });
+    }
+    #[test]
+    fn a_settings_change_keeps_the_scroll_history() {
+        let paragraph = "word ".repeat(80) + "\n";
+        let text = paragraph.repeat(40);
+        let (doc, blocks, settings, mut view, mut rect) = view_of(&text, 0);
+        rect.width = 300;
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            view.scroll(&doc, 3);
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            let middle = view.top;
+            view.scroll(&doc, 3);
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            // A theme change, for example: the cached layout goes, the scroll position stays.
+            view.clear_cache();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            view.scroll(&doc, -3);
+            assert_eq!(view.top, middle);
+            // A new width makes other rows, so the history of row starts goes.
+            view.scroll(&doc, 3);
+            rect.width = 500;
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            assert!(view.history.is_empty());
+            // A reload resets everything.
+            view.scroll(&doc, 3);
+            view.reset();
+            assert!(view.history.is_empty() && view.tiles.is_empty());
+        });
+    }
+    /// The line and column of the caret.
+    fn line_column(doc: &Document) -> (usize, usize) {
+        let line = doc.text.char_to_line(doc.cursor);
+        (line, doc.cursor - doc.text.line_to_char(line))
+    }
+    #[test]
+    fn page_down_and_up_move_by_the_pane_height_and_keep_the_caret_row_and_column() {
+        // Line 12 is short, so the column is clamped there and comes back on line 21.
+        let text: String = (0..100)
+            .map(|i| if i == 12 { "x\n".to_string() } else { format!("line {i:03} some text\n") })
+            .collect();
+        let (mut doc, blocks, settings, mut view, mut rect) = view_of(&text, 0);
+        let row = settings.font_size * 1.65;
+        rect.height = (row * 10.) as u32;
+        doc.select(doc.text.line_to_char(3) + 10, false);
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            let mut page = |doc: &mut Document, view: &mut EditorView, down: bool| {
+                view.page(doc, &blocks, &settings, fonts, down, false);
+                view.layout(doc, &blocks, &settings, fonts, rect);
+                (doc.text.char_to_line(view.top), line_column(doc))
+            };
+            // 10 rows in the pane: a page is 9 rows.
+            assert_eq!(page(&mut doc, &mut view, true), (9, (12, 1)));
+            assert_eq!(page(&mut doc, &mut view, true), (18, (21, 10)));
+            assert_eq!(page(&mut doc, &mut view, false), (9, (12, 1)));
+            assert_eq!(page(&mut doc, &mut view, false), (0, (3, 10)));
+            // At the start, PageUp moves the caret to the start of the text.
+            assert_eq!(page(&mut doc, &mut view, false), (0, (0, 0)));
+        });
+    }
+    #[test]
+    fn page_up_after_page_down_shows_the_same_rows_in_wrapped_text() {
+        let text: String = (0..60).map(|i| format!("{i} {}\n", "word ".repeat(10 + i % 7 * 9))).collect();
+        let (mut doc, blocks, settings, mut view, mut rect) = view_of(&text, 0);
+        rect.width = 300;
+        rect.height = 400;
+        doc.select(30, false);
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            view.layout(&doc, &blocks, &settings, fonts, rect);
+            let mut tops = vec![(view.top, doc.cursor)];
+            for _ in 0..4 {
+                view.page(&mut doc, &blocks, &settings, fonts, true, false);
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                tops.push((view.top, doc.cursor));
+            }
+            for expected in tops.iter().rev().skip(1) {
+                view.page(&mut doc, &blocks, &settings, fonts, false, false);
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                assert_eq!((view.top, doc.cursor), *expected);
+            }
+            // At the end, PageDown moves the caret to the end of the text.
+            for _ in 0..200 {
+                view.page(&mut doc, &blocks, &settings, fonts, true, false);
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+            }
+            assert_eq!(doc.cursor, doc.text.len_chars());
+        });
+    }
+    #[test]
+    fn the_view_top_follows_the_text_after_an_undo() {
+        let base: String = (0..20).map(|i| format!("line {i} foo\n")).collect();
+        let at = |text: &Rope, top: usize| text.slice(top..(top + 6).min(text.len_chars())).to_string();
+        let top_line = 10;
+        // Each edit is made, then undone; the view top was set while the edit was in place.
+        let edits: [(&str, fn(&mut Document)); 6] = [
+            ("lines inserted above", |d| d.replace(5..5, "x\ny\nz\n")),
+            ("lines deleted above", |d| {
+                let (a, b) = (d.text.line_to_char(2), d.text.line_to_char(5));
+                d.replace(a..b, "");
+            }),
+            ("text after the top", |d| {
+                let end = d.text.len_chars() - 3;
+                d.replace(end..end, "tail\n");
+            }),
+            ("replace all", |d| {
+                let text = d.text.to_string().replace("foo", "barbaz");
+                d.replace(0..d.text.len_chars(), &text);
+            }),
+            ("start of the top line", |d| {
+                let start = d.text.line_to_char(10);
+                d.replace(start..start + 4, "LINE IS LONGER");
+            }),
+            ("joined with the top line", |d| {
+                let end = d.text.line_to_char(10) - 1;
+                d.replace(end..end + 1, " ");
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut doc = Document::new(Rope::from_str(&base));
+            edit(&mut doc);
+            let mut view = EditorView::default();
+            // The top at a line start, as after scrolling, and in a line, as in a wrapped one.
+            for column in [0, 5] {
+                let line = top_line.min(doc.text.len_lines() - 1);
+                view.top = doc.text.line_to_char(line) + column;
+                let (edited, shown) = (doc.text.clone(), at(&doc.text, view.top));
+                doc.undo();
+                view.follow_edit(&edited, &doc.text, doc.changed.clone());
+                let new = at(&doc.text, view.top);
+                // A top in a changed line keeps its line and column.
+                let line_column = doc.text.line_to_char(line) + column == view.top;
+                assert!(new == shown || line_column, "{name}, column {column}: {shown:?} became {new:?}");
+                doc.redo();
+                view.top = doc.text.line_to_char(line) + column;
+            }
+        }
+        // A reload keeps the line and column, and never stops inside a cluster.
+        let before = Rope::from_str("a\nbcde\nf");
+        let after = Rope::from_str("a\nbe\u{301}\nf");
+        assert_eq!(top_after_edit(&before, &after, 0..3, 4), 3);
+        assert_eq!(top_after_edit(&before, &after, 0..3, 6), 6);
+        assert_eq!(top_after_edit(&before, &after, 0..3, 7), 6);
+        assert_eq!(top_after_edit(&before, &Rope::new(), 0..1, 6), 0);
     }
 }
