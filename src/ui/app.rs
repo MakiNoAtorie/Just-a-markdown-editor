@@ -14,6 +14,7 @@ use crate::{
         theme::{Palette, color},
     },
     ui::{
+        input::LineInput,
         layout::{Divider, Pane, Split},
         menu::{HEADING_MENU, Popup},
         overlay::{Action, Kind, Overlay, Row},
@@ -22,6 +23,9 @@ use crate::{
 };
 #[path = "gui.rs"]
 mod gui;
+#[path = "title.rs"]
+mod title;
+use title::{PendingRename, TitleEdit};
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Motion, Shaping, fontdb};
 use ropey::Rope;
 use std::{
@@ -176,6 +180,9 @@ enum Hit {
     OutlineResize,
     Scrollbar(u64),
     Divider(usize),
+    /// The title band of a tab: the tab, the x where the shown title starts, and its first
+    /// shown char.
+    Title(u64, i32, usize),
     Do(Act),
 }
 /// Clicks on custom-drawn controls; handled in `App::act`.
@@ -336,6 +343,10 @@ pub struct App {
     /// each tab when Quit was chosen, so that edits made while it waits are not lost (see
     /// `continue_quit`), and so that autosave does not write the edits that it saw.
     quit_waiting: Option<BTreeMap<u64, TextVersion>>,
+    /// The note title that has keyboard focus (see `title.rs`).
+    title_edit: Option<TitleEdit>,
+    /// Title renames that wait for a running save of their tab, by tab id.
+    pending_renames: BTreeMap<u64, PendingRename>,
 }
 /// Word around `pos` for double-click selection; scans at most 256 chars each way.
 fn word_bounds(text: &Rope, pos: usize) -> (usize, usize) {
@@ -922,6 +933,8 @@ impl App {
             waiting_saves: BTreeSet::new(),
             write_threads: 0,
             quit_waiting: None,
+            title_edit: None,
+            pending_renames: BTreeMap::new(),
         }
     }
     fn id(&mut self) -> u64 {
@@ -970,7 +983,7 @@ impl App {
                     format!(
                         "{}{} — {APP_NAME}",
                         if t.document.dirty() { "● " } else { "" },
-                        t.name()
+                        self.shown_name(t)
                     )
                 })
                 .unwrap_or_else(|| APP_NAME.into());
@@ -1052,6 +1065,7 @@ impl App {
     }
     /// Opens `root` as the workspace, asking first when there are unsaved edits.
     fn switch_workspace(&mut self, root: PathBuf) {
+        self.commit_title(false);
         if self.tabs.values().any(|t| t.document.dirty()) {
             self.show(Kind::ChangeWorkspace(root));
         } else {
@@ -1515,6 +1529,7 @@ impl App {
         });
     }
     fn clear_tabs(&mut self) {
+        self.title_edit = None;
         for &id in self.tabs.keys() {
             self.forget_scan(id);
         }
@@ -1629,6 +1644,9 @@ impl App {
         });
     }
     fn close_tab(&mut self, id: u64, discard: bool) {
+        if self.title_edit.as_ref().is_some_and(|edit| edit.tab == id) {
+            self.commit_title(false);
+        }
         if !discard && self.tabs.get(&id).is_some_and(|t| t.document.dirty()) {
             self.overlay = Some(Overlay::new(Kind::Close(id)));
             self.redraw();
@@ -1999,7 +2017,10 @@ impl App {
             // Edits made while the operation runs are saved when it is done.
             self.running.push(operation.clone());
         }
-        let generation = self.generation;
+        self.spawn_operation(storage, self.generation, operation);
+    }
+    /// Runs a file operation on a thread. It sends `Operation` with `generation` when done.
+    fn spawn_operation(&mut self, storage: Arc<LocalStorage>, generation: u64, operation: FileOp) {
         let proxy = self.proxy.clone();
         self.write_threads += 1;
         std::thread::spawn(move || {
@@ -2594,6 +2615,7 @@ impl App {
             Act::Toggle(key) => self.change(|s| match key {
                 "show_markers" => s.show_markers = !s.show_markers,
                 "typewriter" => s.typewriter = !s.typewriter,
+                "show_title" => s.show_title = !s.show_title,
                 _ => s.autosave = !s.autosave,
             }),
             Act::Accent(colour) => self.change(|s| s.accent = format!("#{colour:06x}")),
@@ -2810,6 +2832,9 @@ impl App {
         true
     }
     fn command(&mut self, command: Command) {
+        if self.title_before_command(command) {
+            return;
+        }
         self.dirty_session();
         let active = self.active_id();
         let editable = self.editable_id();
@@ -3207,6 +3232,10 @@ impl App {
         }
         let primary = platform::primary(self.modifiers);
         let shift = self.modifiers.shift_key();
+        self.title_follow_focus();
+        if self.title_edit.is_some() && !primary && !self.modifiers.alt_key() && self.title_key(&key, text) {
+            return;
+        }
         if let Some(command) = commands::resolve(
             &shortcut_key,
             primary,
@@ -3234,6 +3263,11 @@ impl App {
                 return;
             }
         }
+        if self.title_edit.is_some() {
+            // Other keys do not reach the text below the title.
+            self.redraw();
+            return;
+        }
         if matches!(key, Key::Named(NamedKey::Escape)) {
             self.preedit.clear();
             if self
@@ -3248,8 +3282,10 @@ impl App {
         let Some(id) = self.active_id() else {
             return;
         };
+        let title_editable = self.title_editable(id);
         let tab = self.tabs.get_mut(&id).unwrap();
         let mut edited = false;
+        let mut to_title = false;
         match key {
             Key::Named(NamedKey::ArrowLeft) => {
                 tab.document.horizontal(false, shift, primary);
@@ -3267,15 +3303,25 @@ impl App {
                 };
                 let mut settings = self.settings.clone();
                 settings.font_size *= self.scale;
-                tab.view.motion(
-                    &mut tab.document,
-                    &tab.blocks,
-                    &settings,
-                    &mut self.fonts,
-                    motion,
-                    shift,
-                );
-                tab.view.ensure_cursor();
+                if matches!(motion, Motion::Up) && !shift && title_editable {
+                    // Up on the first row of the text goes to the title. The layout must
+                    // match the text, which can have changed since the last frame.
+                    if let Some(rect) = tab.view.rect {
+                        tab.view.layout(&tab.document, &tab.blocks, &settings, &mut self.fonts, rect);
+                    }
+                    to_title = tab.view.caret_below_title(tab.document.cursor);
+                }
+                if !to_title {
+                    tab.view.motion(
+                        &mut tab.document,
+                        &tab.blocks,
+                        &settings,
+                        &mut self.fonts,
+                        motion,
+                        shift,
+                    );
+                    tab.view.ensure_cursor();
+                }
             }
             Key::Named(NamedKey::Home) => {
                 let start = if primary {
@@ -3342,6 +3388,9 @@ impl App {
         }
         if edited {
             self.edited(id);
+        }
+        if to_title {
+            self.begin_title(id);
         }
         self.redraw();
     }
@@ -3532,6 +3581,7 @@ impl App {
         }
     }
     fn autosave(&mut self, event_loop: &ActiveEventLoop) {
+        self.title_follow_focus();
         self.update_watch();
         self.continue_quit();
         let now = Instant::now();
@@ -3960,6 +4010,13 @@ impl App {
         }
         let found = self.hit_at(x, y);
         let hit = found.as_ref().map(|(_, hit)| hit.clone());
+        // A click outside the focused title renames from it. Menus keep the title focused,
+        // so that Edit > Paste goes to the title.
+        let on_title = matches!(&hit, Some(Hit::Title(id, ..)) if self.title_edit.as_ref().is_some_and(|e| e.tab == *id));
+        let menu = self.popup.is_some() || matches!(&hit, Some(Hit::Do(Act::Menu(_))));
+        if !on_title && !menu {
+            self.commit_title(false);
+        }
         if button == MouseButton::Right {
             if blocked {
                 self.popup = None;
@@ -4056,6 +4113,11 @@ impl App {
                 self.drag = Some(Drag::Scrollbar(id));
                 self.mouse_move(self.mouse);
             }
+            Some(Hit::Title(id, text_x, first)) => {
+                if button == MouseButton::Left {
+                    self.title_click(id, text_x, first, x);
+                }
+            }
             None => self.editor_click(x, y),
         }
         self.title();
@@ -4068,7 +4130,7 @@ impl App {
                 CursorIcon::RowResize
             }
             Some(Hit::Divider(_)) => CursorIcon::ColResize,
-            Some(Hit::Do(Act::Field(_))) => CursorIcon::Text,
+            Some(Hit::Do(Act::Field(_)) | Hit::Title(..)) => CursorIcon::Text,
             Some(Hit::Do(Act::Block | Act::Dismiss)) => CursorIcon::Default,
             Some(_) => CursorIcon::Pointer,
             None if !self.modal() && self.over_editor(self.mouse.x, self.mouse.y) => {
@@ -4397,6 +4459,14 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Saved(id, epoch, revision, snapshot, result) => {
+                // A title rename that waited for this save starts before any later save, so
+                // that save waits for the rename and writes to the new path.
+                if let Some(rename) = self.pending_renames.remove(&id) {
+                    let moved = self.tabs.get(&id).is_some_and(|tab| tab.path.as_ref() != Some(&rename.from));
+                    if !moved {
+                        self.start_rename(rename);
+                    }
+                }
                 if let Some(tab) = self.tabs.get_mut(&id) {
                     tab.saving = false;
                     // True when a clean disk version replaced the text while the save ran.
@@ -4888,6 +4958,8 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(overlay) = self.overlay.as_mut().filter(|o| o.focused) {
                     overlay.type_text(&text);
                     self.refresh_overlay();
+                } else if self.title_edit.is_some() {
+                    self.title_type(&text);
                 } else if let Some(id) = self.editable_id() {
                     self.tabs.get_mut(&id).unwrap().document.insert(&text);
                     self.edited(id);
@@ -4968,6 +5040,7 @@ impl ApplicationHandler<UserEvent> for App {
             // Opened in `about_to_wait`, together with the other files of the drop.
             WindowEvent::DroppedFile(path) => self.dropped.push(path),
             WindowEvent::Focused(false) => {
+                self.commit_title(false);
                 self.drag = None;
                 self.modifiers = ModifiersState::empty();
                 // Paint again so a tab drag ghost or a tooltip does not stay on screen.
@@ -5441,6 +5514,58 @@ mod tests {
                     let html =
                         std::fs::read_to_string(self.outside.path().join("first.html")).unwrap();
                     assert!(html.contains("<p>mine outside document</p>"), "{html}");
+                    // The title renames a workspace file. While a save runs, the rename
+                    // waits for it.
+                    let second = self.second;
+                    self.app.activate_tab(second);
+                    let tab = self.app.tabs.get_mut(&second).unwrap();
+                    tab.document.select(0, false);
+                    tab.document.insert("x");
+                    self.app.edited(second);
+                    self.app.save(second, false);
+                    assert!(self.app.tabs[&second].saving);
+                    self.app.frame(event_loop);
+                    assert!(self.app.hits.iter().any(|(_, hit)| matches!(hit, Hit::Title(id, ..) if *id == second)));
+                    self.app.tabs.get_mut(&second).unwrap().document.select(3, false);
+                    self.app.begin_title(second);
+                    assert_eq!(self.app.title_edit.as_ref().unwrap().input.text, "second");
+                    self.app.command(Command::SelectAll);
+                    self.app.key(Key::Character("T".into()), "t".into(), Some("Titled: note"));
+                    assert_eq!(self.app.status, workspace::REFUSED_CHARACTERS);
+                    assert_eq!(self.app.shown_name(&self.app.tabs[&second]), "Titled note.md");
+                    self.app.key(Key::Named(NamedKey::Enter), "enter".into(), None);
+                    assert!(self.app.title_edit.is_none());
+                    assert!(self.app.pending_renames.contains_key(&second));
+                    assert_eq!(self.app.tabs[&second].document.cursor, 0);
+                    self.phase = 14;
+                }
+                14 if self.app.tabs[&self.second].path.as_deref() == Some(Path::new("Titled note.md"))
+                    && !self.app.tabs[&self.second].saving
+                    && !self.app.tabs[&self.second].document.dirty() =>
+                {
+                    let second = self.second;
+                    let disk = std::fs::read_to_string(self.folder.path().join("Titled note.md")).unwrap();
+                    assert!(disk.starts_with("x# Second"), "{disk}");
+                    assert!(!self.folder.path().join("second.md").exists());
+                    // Edits made while the rename runs are saved to the new path.
+                    self.app.tabs.get_mut(&second).unwrap().document.insert("y");
+                    self.app.edited(second);
+                    self.app.begin_title(second);
+                    self.app.command(Command::SelectAll);
+                    self.app.key(Key::Character("F".into()), "f".into(), Some("Final"));
+                    self.app.key(Key::Named(NamedKey::ArrowDown), "arrowdown".into(), None);
+                    assert!(self.app.in_operation(second));
+                    self.app.save(second, false);
+                    assert!(self.app.waiting_saves.contains(&second));
+                    self.phase = 15;
+                }
+                15 if self.app.tabs[&self.second].path.as_deref() == Some(Path::new("Final.md"))
+                    && !self.app.tabs[&self.second].saving
+                    && !self.app.tabs[&self.second].document.dirty() =>
+                {
+                    let disk = std::fs::read_to_string(self.folder.path().join("Final.md")).unwrap();
+                    assert!(disk.starts_with("yx# Second"), "{disk}");
+                    assert!(!self.folder.path().join("Titled note.md").exists());
                     // Later phases expect the cursor where the earlier phases left it.
                     self.app.tabs.get_mut(&self.first).unwrap().document.select(5, false);
                     self.app.persist_session(false);

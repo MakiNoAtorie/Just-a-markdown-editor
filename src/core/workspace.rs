@@ -12,6 +12,52 @@ pub fn valid_relative(path: &Path) -> bool {
             .all(|p| matches!(p, Component::Normal(_) | Component::CurDir))
 }
 
+/// Why a name with a character that `title_char_allowed` refuses cannot be used.
+pub const REFUSED_CHARACTERS: &str = r#"Names cannot contain < > : " / \ | ? * or control characters."#;
+
+/// False for the characters that Windows does not allow in a file name: `< > : " / \ | ? *`
+/// and control characters.
+pub fn title_char_allowed(c: char) -> bool {
+    !c.is_control() && !r#"<>:"/\|?*"#.contains(c)
+}
+
+/// The file name for a note title: the title without spaces at the ends and without dots or
+/// spaces at the end, with the Markdown extension of `old_name` (`.md` when there is none).
+/// Returns why the name cannot be used, for example a reserved name such as `con`.
+pub fn title_file_name(title: &str, old_name: Option<&str>) -> Result<String, &'static str> {
+    let stem = title.trim().trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        return Err("Enter a name.");
+    }
+    if !stem.chars().all(title_char_allowed) {
+        return Err(REFUSED_CHARACTERS);
+    }
+    let extension = old_name
+        .map(Path::new)
+        .filter(|old| markdown_file(old))
+        .and_then(Path::extension)
+        .map_or_else(|| "md".into(), |e| e.to_string_lossy());
+    let name = format!("{stem}.{extension}");
+    if let Some(problem) = name_problem(Path::new(&name)) {
+        return Err(problem);
+    }
+    // Windows allows 255 UTF-16 units in one name.
+    if name.encode_utf16().count() > 255 {
+        return Err("The name is too long.");
+    }
+    Ok(name)
+}
+
+/// The title of a note file: its name without the Markdown extension.
+pub fn title_of(name: &str) -> &str {
+    let path = Path::new(name);
+    if markdown_file(path) {
+        path.file_stem().and_then(OsStr::to_str).unwrap_or(name)
+    } else {
+        name
+    }
+}
+
 /// Returns why Windows cannot use `path` as a new file or folder name, or `None` if it can.
 /// Workspace paths are verbatim (`\\?\`), so Windows does not reject these names itself:
 /// a `:` makes an alternate data stream, and `con` or `name.` make files that Explorer cannot open.
@@ -21,8 +67,8 @@ pub fn name_problem(path: &Path) -> Option<&'static str> {
             continue;
         };
         let name = name.to_string_lossy();
-        if name.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c)) {
-            return Some(r#"Names cannot contain < > : " / \ | ? * or control characters."#);
+        if !name.chars().all(title_char_allowed) {
+            return Some(REFUSED_CHARACTERS);
         }
         if name.ends_with('.') || name.ends_with(' ') {
             return Some("Names cannot end with a dot or a space.");
@@ -456,6 +502,42 @@ mod tests {
         for good in ["notes.md", "sub/notes.md", "console.md", "com10.md", "com.md", "a€.md", "aux-notes"] {
             assert!(name_problem(Path::new(good)).is_none(), "{good}");
         }
+    }
+    #[test]
+    fn note_titles_become_file_names() {
+        let name = |title: &str, old: Option<&str>| title_file_name(title, old);
+        // Spaces at the ends and dots or spaces at the end are removed.
+        assert_eq!(name("  Plan  ", Some("old.md")), Ok("Plan.md".into()));
+        assert_eq!(name("a.", Some("old.md")), Ok("a.md".into()));
+        assert_eq!(name("a. . ", None), Ok("a.md".into()));
+        assert_eq!(name("v1.2 notes", None), Ok("v1.2 notes.md".into()));
+        // The old Markdown extension stays, also its case; other names get .md.
+        assert_eq!(name("Plan", Some("old.markdown")), Ok("Plan.markdown".into()));
+        assert_eq!(name("Plan", Some("old.MD")), Ok("Plan.MD".into()));
+        assert_eq!(name("Plan", Some("old.txt")), Ok("Plan.md".into()));
+        // A case-only change is a new name.
+        assert_eq!(name("Note", Some("note.md")), Ok("Note.md".into()));
+        for bad in ["", "   ", "...", "x:y", "a/b", "a\\b", "what?", "con", "LPT1", "nul "] {
+            assert!(name(bad, Some("old.md")).is_err(), "{bad:?}");
+        }
+        assert_eq!(name("x:y", None), Err(REFUSED_CHARACTERS));
+        // At most 255 UTF-16 units with the extension.
+        assert!(name(&"a".repeat(252), None).is_ok());
+        assert!(name(&"a".repeat(253), None).is_err());
+        assert!(name(&"😀".repeat(126), None).is_ok());
+        assert!(name(&"😀".repeat(127), None).is_err());
+    }
+    #[test]
+    fn refused_title_characters_match_the_name_rules() {
+        for c in ['<', '>', ':', '"', '/', '\\', '|', '?', '*', '\n', '\t', '\u{7f}'] {
+            assert!(!title_char_allowed(c), "{c:?}");
+        }
+        for c in ['a', ' ', '.', '-', 'é', '日', '😀'] {
+            assert!(title_char_allowed(c), "{c:?}");
+        }
+        assert_eq!(title_of("Plan.md"), "Plan");
+        assert_eq!(title_of("a.b.markdown"), "a.b");
+        assert_eq!(title_of("notes.txt"), "notes.txt");
     }
     #[test]
     fn changes_in_skipped_folders_do_not_change_the_index() {

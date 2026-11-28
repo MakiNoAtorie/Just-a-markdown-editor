@@ -1,4 +1,5 @@
 use crate::core::{commands::Command, workspace::Match};
+use crate::ui::input::LineInput;
 use std::path::PathBuf;
 
 #[derive(Clone, PartialEq)]
@@ -153,25 +154,23 @@ impl Overlay {
             &mut self.query
         }
     }
+    /// Runs `edit` on the active field as a `LineInput`, then keeps its text, caret and selection.
+    fn with_input<R>(&mut self, edit: impl FnOnce(&mut LineInput) -> R) -> R {
+        let mut line = LineInput {
+            text: std::mem::take(self.input()),
+            caret: self.caret,
+            select_all: self.select_all,
+        };
+        let result = edit(&mut line);
+        *self.input() = line.text;
+        self.caret = line.caret;
+        self.select_all = line.select_all;
+        result
+    }
     pub fn type_text(&mut self, text: &str) {
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
-        // Nothing to insert: keep the field, even when all text is selected.
-        if text.is_empty() {
-            return;
+        if self.with_input(|line| line.type_text(text)) {
+            self.note.clear();
         }
-        self.note.clear();
-        if self.select_all {
-            self.input().clear();
-            self.select_all = false;
-            self.caret = None;
-        }
-        let at = self.caret();
-        let field = self.input();
-        let byte = field.char_indices().nth(at).map_or(field.len(), |(i, _)| i);
-        field.insert_str(byte, &text);
-        let end = field.chars().count();
-        let moved = at + text.chars().count();
-        self.caret = (moved < end).then_some(moved);
     }
     /// Scrolls the result list so the selected row is on screen.
     pub fn reveal(&mut self) {
@@ -182,36 +181,12 @@ impl Overlay {
         }
     }
     pub fn caret(&mut self) -> usize {
-        let len = self.input().chars().count();
-        self.caret.unwrap_or(len).min(len)
+        self.with_input(|line| line.caret())
     }
     /// Moves the caret one char, or with `delete` removes the char before (`back`) or after it.
     pub fn edit(&mut self, back: bool, delete: bool) {
         self.note.clear();
-        if self.select_all {
-            self.select_all = false;
-            if delete {
-                self.input().clear();
-                self.caret = None;
-                return;
-            }
-            // Left goes to the start and Right to the end of the text.
-            let has_text = !self.input().is_empty();
-            self.caret = if back && has_text { Some(0) } else { None };
-            return;
-        }
-        let at = self.caret();
-        let field = self.input();
-        let len = field.chars().count();
-        let target = if back { at.saturating_sub(1) } else { (at + 1).min(len) };
-        if delete {
-            let (from, to) = (at.min(target), at.max(target));
-            let bytes: Vec<_> = field.char_indices().map(|(i, _)| i).chain([field.len()]).collect();
-            field.replace_range(bytes[from]..bytes[to], "");
-            self.caret = (from < len - (to - from)).then_some(from);
-        } else {
-            self.caret = (target < len).then_some(target);
-        }
+        self.with_input(|line| line.edit(back, delete));
     }
 }
 
@@ -219,38 +194,18 @@ impl Overlay {
 mod tests {
     use super::*;
 
-    fn selected_field(text: &str) -> Overlay {
-        let mut overlay = Overlay::new(Kind::Find);
-        overlay.query = text.to_owned();
-        overlay.select_all = true;
-        overlay
-    }
-
     #[test]
-    fn left_with_all_selected_goes_to_the_start() {
-        let mut overlay = selected_field("hello");
-        overlay.edit(true, false);
-        assert!(!overlay.select_all);
-        assert_eq!(overlay.caret(), 0);
-        assert_eq!(overlay.query, "hello");
-    }
-
-    #[test]
-    fn right_with_all_selected_goes_to_the_end() {
-        let mut overlay = selected_field("hello");
-        overlay.caret = Some(1);
-        overlay.edit(false, false);
-        assert!(!overlay.select_all);
-        assert_eq!(overlay.caret(), 5);
-    }
-
-    #[test]
-    fn empty_paste_keeps_the_selected_text() {
-        let mut overlay = selected_field("hello");
-        overlay.type_text("\r\n\t");
-        assert_eq!(overlay.query, "hello");
-        assert!(overlay.select_all);
-        overlay.type_text("x");
-        assert_eq!(overlay.query, "x");
+    fn edits_go_to_the_active_field() {
+        let mut overlay = Overlay::new(Kind::Replace);
+        overlay.query = "find".into();
+        overlay.secondary = true;
+        overlay.type_text("new");
+        overlay.edit(true, true);
+        assert_eq!((overlay.query.as_str(), overlay.replacement.as_str()), ("find", "ne"));
+        overlay.note = "old note".into();
+        overlay.type_text("\t");
+        assert_eq!(overlay.note, "old note");
+        overlay.type_text("w");
+        assert!(overlay.note.is_empty());
     }
 }

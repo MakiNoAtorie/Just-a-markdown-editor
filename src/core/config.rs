@@ -15,6 +15,8 @@ pub struct Settings {
     #[serde(with = "max_width")]
     pub max_width: Option<f32>,
     pub typewriter: bool,
+    /// Show the file name as a large title above the text.
+    pub show_title: bool,
     pub autosave: bool,
     /// Megabytes of changed text each document keeps for undo.
     pub undo_limit_mb: usize,
@@ -47,6 +49,7 @@ impl Default for Settings {
             font_size: 18.,
             max_width: Some(920.),
             typewriter: false,
+            show_title: true,
             autosave: true,
             undo_limit_mb: 50,
             keymap: BTreeMap::new(),
@@ -190,5 +193,12 @@ mod tests {
         assert!(Settings::parse("max_width = 100").is_err());
         let width = Settings::parse(&Settings::default().serialize()).unwrap().max_width;
         assert_eq!(width, Some(920.));
+    }
+    #[test]
+    fn the_title_shows_unless_turned_off() {
+        assert!(Settings::default().show_title);
+        assert!(Settings::parse("theme = \"light\"").unwrap().show_title);
+        assert!(!Settings::parse("show_title = false").unwrap().show_title);
+        assert!(Settings::default().serialize().contains("show_title = true"));
     }
 }

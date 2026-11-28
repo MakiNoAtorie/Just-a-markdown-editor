@@ -175,10 +175,10 @@ fn visible_caret(caret: Rect, visible: Option<Rect>) -> Rect {
     }
 }
 
-/// Where the IME candidate window goes: at the focused field while an overlay takes the
-/// keys, otherwise at the editor caret. None keeps the last position.
-fn ime_target(overlay_focused: bool, field: Option<Rect>, editor: Option<Rect>) -> Option<Rect> {
-    if overlay_focused { field } else { editor }
+/// Where the IME candidate window goes: at the focused field while an overlay field or the
+/// note title takes the keys, otherwise at the editor caret. None keeps the last position.
+fn ime_target(field_focused: bool, field: Option<Rect>, editor: Option<Rect>) -> Option<Rect> {
+    if field_focused { field } else { editor }
 }
 
 impl App {
@@ -233,13 +233,17 @@ impl App {
     }
     pub(super) fn measure(&mut self, text: &str, size: f32, face: Face) -> f32 {
         let font = self.text_font();
+        self.measure_in(&font, text, size, face)
+    }
+    /// The width of one line of `text` in `font`.
+    fn measure_in(&mut self, font: &str, text: &str, size: f32, face: Face) -> f32 {
         let key = format!("{text}\0{size}\0{font}\0{}", face as u8);
         if let Some(width) = self.widths.get(&key) {
             return *width;
         }
         let mut buffer = Buffer::new_empty(Metrics::new(size, size * 1.5));
         buffer.set_size(None, None);
-        buffer.set_text(text, &face_attrs(&font, 0, face), Shaping::Advanced, None);
+        buffer.set_text(text, &face_attrs(font, 0, face), Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fonts, false);
         let width = buffer.layout_runs().map(|run| run.line_w).fold(0., f32::max);
         if self.widths.len() > 4096 {
@@ -609,7 +613,7 @@ impl App {
             shown += 1;
             let id = pane.tabs[index];
             let tab = &self.tabs[&id];
-            let (name, dirty) = (tab.name(), tab.document.dirty());
+            let (name, dirty) = (self.shown_name(tab), tab.document.dirty());
             let tab_rect = Rect {
                 x: rect.x + column as i32 * width as i32,
                 y: rect.y,
@@ -899,10 +903,18 @@ impl App {
         let mut settings = self.settings.clone();
         settings.font_size *= self.scale;
         let highlights = if find.is_some() { self.find_highlights() } else { Vec::new() };
+        let title_size = settings.font_size * 2.;
+        let title_line = (title_size * 1.3).ceil();
+        let band = if self.settings.show_title { title_line + self.su(16.) as f32 } else { 0. };
+        let title_focused = self.title_edit.as_ref().is_some_and(|edit| edit.tab == id);
         let tab = self.tabs.get_mut(&id).unwrap();
         tab.view.highlights = highlights;
+        tab.view.band = band;
+        tab.view.caret_hidden = title_focused;
         tab.view.layout(&tab.document, &tab.blocks, &settings, &mut self.fonts, editor_rect);
         tab.view.paint(&tab.document, &mut self.fonts, &mut self.renderer);
+        let title_top = tab.view.title_top();
+        let text_top = tab.view.shown_band() as i32;
         let empty = tab.document.text.len_chars() == 0 && !tab.loading;
         let untitled = tab.path.is_none();
         let (len_chars, len_lines, top_char) =
@@ -912,10 +924,26 @@ impl App {
                 // While a file streams in, `top` can be past the loaded text.
                 tab.view.top.min(tab.document.text.len_chars()),
             );
+        if let Some(top) = title_top {
+            let line = Rect {
+                y: editor_rect.y + top.round() as i32,
+                height: title_line as u32,
+                ..editor_rect
+            };
+            // The click area also takes the padding above the title and the margins beside it,
+            // but never the toolbar above the padding.
+            let hit_top = (line.y - padding_y as i32).max(editor_rect.y - padding_y as i32);
+            let hit = Rect {
+                y: hit_top,
+                height: (line.y + band as i32 - hit_top).max(0) as u32,
+                ..rect
+            };
+            self.paint_title(id, line, title_size, hit, editor_rect, p);
+        }
         if empty && !focus {
             let hint = Rect {
                 x: editor_rect.x + self.s(10.),
-                y: editor_rect.y,
+                y: editor_rect.y + text_top,
                 width: editor_rect.width,
                 height: (settings.font_size * 1.65) as u32,
             };
@@ -923,7 +951,7 @@ impl App {
             if untitled && self.tree_rect.is_none() {
                 let (height, gap) = (self.su(34.), self.s(10.));
                 let mut x = editor_rect.x;
-                let y = editor_rect.y + self.s(64.);
+                let y = editor_rect.y + text_top + self.s(64.);
                 let mut buttons = vec![
                     ("Open folder…", Command::Open, Look::Primary),
                     ("Open file…", Command::OpenFile, Look::Outline),
@@ -949,8 +977,8 @@ impl App {
             let estimated = (len_chars as f32
                 / (editor_rect.width as f32 / (settings.font_size * 0.55)).max(1.))
             .max(len_lines as f32);
-            let thumb = (scrollbar.height as f32
-                * (editor_rect.height as f32 / (estimated * settings.font_size * 1.65)).min(1.))
+            let content = estimated * settings.font_size * 1.65 + band;
+            let thumb = (scrollbar.height as f32 * (editor_rect.height as f32 / content).min(1.))
             .max(self.su(24.) as f32) as u32;
             let thumb = thumb.min(scrollbar.height);
             let track = Rect {
@@ -1465,10 +1493,139 @@ impl App {
         }
         self.hits.push((rect, Hit::Do(hit)));
     }
+    /// The width of `text` in the title font: the editor font in bold.
+    fn title_width(&mut self, text: &str, size: f32) -> f32 {
+        let font = self.settings.editor_font.clone();
+        self.measure_in(&font, text, size, Face::Bold)
+    }
+    /// One line of title text at (`x`, `y`), drawn only inside `clip`.
+    fn title_text(&mut self, text: &str, x: i32, y: i32, size: f32, tint: u32, clip: Rect) {
+        let font = self.settings.editor_font.clone();
+        let key = format!("title\0{text}\0{size}\0{tint}\0{font}");
+        let buffer = self.labels.entry(key).or_insert_with(|| {
+            let mut buffer = Buffer::new_empty(Metrics::new(size, size * 1.3));
+            buffer.set_size(None, None);
+            buffer.set_wrap(Wrap::None);
+            buffer.set_text(text, &face_attrs(&font, tint, Face::Bold), Shaping::Advanced, None);
+            buffer
+        });
+        self.renderer.text(&mut self.fonts, buffer, x, y, clip);
+    }
+    /// The char index in `text` nearest to the window x `x`, when the title shows `text` from
+    /// char `first` at `text_x`.
+    pub(super) fn title_caret_at(&mut self, text: &str, text_x: i32, first: usize, x: f64) -> usize {
+        let size = self.settings.font_size * self.scale * 2.;
+        let chars: Vec<char> = text.chars().collect();
+        let first = first.min(chars.len());
+        let (mut best, mut distance) = (first, f64::MAX);
+        for end in first..=chars.len() {
+            let head: String = chars[first..end].iter().collect();
+            let edge = text_x as f64 + self.title_width(&head, size) as f64;
+            if (edge - x).abs() < distance {
+                (best, distance) = (end, (edge - x).abs());
+            }
+            if edge > x {
+                break;
+            }
+        }
+        best
+    }
+    /// Paints the title of tab `id` in `line`: bold, centered in the text column. A long
+    /// title is cut with "…", or while it is edited, scrolled so the caret shows. `hit` is
+    /// the area that takes clicks for the title, `column` the text area that clips it.
+    fn paint_title(&mut self, id: u64, line: Rect, size: f32, hit: Rect, column: Rect, p: Palette) {
+        let edit = self
+            .title_edit
+            .as_ref()
+            .filter(|edit| edit.tab == id)
+            .map(|edit| (edit.input.text.clone(), edit.input.caret(), edit.input.select_all));
+        let focused = edit.is_some();
+        let (text, caret, select_all) = edit.unwrap_or_else(|| (self.shown_title(id), 0, false));
+        let preedit = if focused { self.preedit.clone() } else { String::new() };
+        let clip = line.intersect(column);
+        let room = line.width as f32;
+        let caret_width = self.su(2.).max(1);
+        let caret_box = |x: i32| Rect { x, y: line.y + (line.height / 10) as i32, width: caret_width, height: line.height * 8 / 10 };
+        if text.is_empty() && preedit.is_empty() {
+            let placeholder = "Untitled";
+            let width = self.title_width(placeholder, size);
+            let x = line.x + ((room - width) / 2.).max(0.) as i32;
+            self.title_text(placeholder, x, line.y, size, mix(p.muted, p.background, 0.35), clip);
+            if focused {
+                self.renderer.fill(caret_box(x).intersect(clip), p.accent);
+                self.ime_field = Some(visible_caret(caret_box(x), self.renderer.clip()));
+            }
+            self.hits.push((hit, Hit::Title(id, x, 0)));
+            return;
+        }
+        // The text with the IME composition at the caret; `anchor` is just after it.
+        let chars: Vec<char> = text.chars().collect();
+        let mut shown: Vec<char> = chars[..caret].to_vec();
+        shown.extend(preedit.chars());
+        let anchor = shown.len();
+        shown.extend(&chars[caret..]);
+        let full: String = shown.iter().collect();
+        let width = self.title_width(&full, size);
+        let (x, first, visible) = if width <= room {
+            (line.x + ((room - width) / 2.) as i32, 0, full)
+        } else if focused {
+            // The smallest number of hidden chars at the front that shows the caret.
+            let (mut low, mut high) = (0, anchor);
+            while low < high {
+                let mid = (low + high) / 2;
+                let head: String = shown[mid..anchor].iter().collect();
+                if self.title_width(&head, size) + caret_width as f32 <= room {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            (line.x, low, shown[low..].iter().collect())
+        } else {
+            (line.x, 0, self.fit_title(&text, room, size))
+        };
+        if select_all {
+            let selected = self.title_width(&visible, size).min(room).ceil() as u32;
+            self.renderer.fill(Rect { x, width: selected, ..line }.intersect(clip), p.selection);
+        }
+        self.title_text(&visible, x, line.y, size, p.text, clip);
+        if focused {
+            let before = |app: &mut App, end: usize| {
+                let head: String = shown[first.min(end)..end].iter().collect();
+                x + app.title_width(&head, size).round() as i32
+            };
+            if !preedit.is_empty() {
+                let start = before(self, caret);
+                let underline = Rect { x: start, y: line.y + line.height as i32 - self.s(4.), width: self.title_width(&preedit, size).ceil() as u32, height: self.su(1.).max(1) };
+                self.renderer.fill(underline.intersect(clip), p.accent);
+            }
+            let caret_x = before(self, anchor);
+            self.renderer.fill(caret_box(caret_x).intersect(clip), p.accent);
+            self.ime_field = Some(visible_caret(caret_box(caret_x), self.renderer.clip()));
+        }
+        self.hits.push((hit, Hit::Title(id, x, first)));
+    }
+    /// `text` cut at the end with "…" so that it fits `width` in the title font.
+    fn fit_title(&mut self, text: &str, width: f32, size: f32) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        // The most chars that fit with the "…" (binary search).
+        let (mut low, mut high) = (0, chars.len());
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let head: String = chars[..mid].iter().chain(['…'].iter()).collect();
+            if self.title_width(&head, size) <= width {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        chars[..low].iter().chain(['…'].iter()).collect()
+    }
     /// Paints the IME composition at the editor caret, on its own background so that it does
     /// not mix with the text below. A focused overlay field paints its own composition.
     pub(super) fn paint_preedit(&mut self, window: Rect, p: Palette) {
-        if self.preedit.is_empty() || self.overlay.as_ref().is_some_and(|o| o.focused) {
+        // A focused overlay field or title paints its own composition.
+        if self.preedit.is_empty() || self.overlay.as_ref().is_some_and(|o| o.focused) || self.title_edit.is_some() {
             return;
         }
         let Some(caret) = self.editor_caret() else {
@@ -1502,8 +1659,8 @@ impl App {
     /// painted field stored, and clears it for the next frame.
     pub(super) fn ime_area(&mut self) -> Option<Rect> {
         let field = self.ime_field.take();
-        let overlay_focused = self.overlay.as_ref().is_some_and(|o| o.focused);
-        ime_target(overlay_focused, field, self.editor_caret())
+        let field_focused = self.overlay.as_ref().is_some_and(|o| o.focused) || self.title_edit.is_some();
+        ime_target(field_focused, field, self.editor_caret())
     }
     pub(super) fn paint_overlay(&mut self, window: Rect, top: i32, p: Palette) {
         let Some(overlay) = &self.overlay else {
@@ -1821,12 +1978,12 @@ Type a different folder path to move it as well.", base(old)),
     fn paint_settings(&mut self, window: Rect, p: Palette) {
         let s = self.settings.clone();
         // Short windows get tighter rows and no description lines so everything still fits.
-        let roomy = self.su(58.) + 3 * self.su(34.) + 8 * self.su(30.) + 3 * self.su(42.) + self.su(88.);
+        let roomy = self.su(58.) + 3 * self.su(34.) + 8 * self.su(30.) + 4 * self.su(42.) + self.su(88.);
         let compact = window.height < roomy + self.su(24.);
-        let base = if compact { self.s(26.) } else { ((window.height.saturating_sub(self.su(260.)) / 11).clamp(self.su(30.), self.su(38.))) as i32 };
+        let base = if compact { self.s(26.) } else { ((window.height.saturating_sub(self.su(260.)) / 12).clamp(self.su(30.), self.su(38.))) as i32 };
         let extra = if compact { 0 } else { self.s(12.) };
         let heading = if compact { self.s(26.) } else { self.s(34.) };
-        let height = self.su(58.) + (3 * heading) as u32 + (8 * base + 3 * (base + extra)) as u32 + if compact { self.su(70.) } else { self.su(88.) };
+        let height = self.su(58.) + (3 * heading) as u32 + (8 * base + 4 * (base + extra)) as u32 + if compact { self.su(70.) } else { self.su(88.) };
         let rect = self.dialog_box(window, 580., height, p);
         let pad = self.s(28.);
         let mut y = rect.y + self.s(14.);
@@ -1840,7 +1997,7 @@ Type a different folder path to move it as well.", base(old)),
         let foot_line = foot.y - self.s(10.);
         // The rows scroll between the header line and the footer line when the window is short.
         let body = Rect { x: rect.x + 1, y: y + 1, width: rect.width - 2, height: (foot_line - y - 1).max(0) as u32 };
-        let content = self.s(10.) + 3 * heading + 8 * base + 3 * (base + extra);
+        let content = self.s(10.) + 3 * heading + 8 * base + 4 * (base + extra);
         let max_scroll = (content - body.height as i32).max(0);
         let scroll = match self.overlay.as_mut() {
             Some(overlay) => {
@@ -1938,6 +2095,7 @@ Type a different folder path to move it as well.", base(old)),
         let switches = [
             ("Show Markdown symbols", Some("Keep # and ** visible on every line, not just the current one"), "show_markers", s.show_markers),
             ("Typewriter scrolling", Some("Keep the line you are typing in the middle of the screen"), "typewriter", s.typewriter),
+            ("Show note title", Some("Show the file name as a large title above the text; edit it to rename the file"), "show_title", s.show_title),
         ];
         for (text, note, key, on) in switches {
             y = self.switch_row(rect, y, base + extra, text, if compact { None } else { note }, key, on, p);
