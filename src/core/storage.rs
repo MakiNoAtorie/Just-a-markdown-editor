@@ -260,6 +260,18 @@ impl LocalStorage {
             _ => error,
         })
     }
+    /// Removes the file `path` only when it is empty, and returns true when it was removed.
+    /// A file with text is kept. It is for an empty file that the app made and no longer
+    /// needs, so nothing can be lost and the file does not go to the Recycle Bin.
+    pub fn remove_empty(&self, path: &Path) -> io::Result<bool> {
+        let target = self.resolve(path)?;
+        let metadata = fs::metadata(&target)?;
+        if !metadata.is_file() || metadata.len() != 0 {
+            return Ok(false);
+        }
+        fs::remove_file(target)?;
+        Ok(true)
+    }
     pub fn write_checked(&self, path: &Path, text: &Rope, expected: &Rope) -> io::Result<Option<Rope>> {
         let disk = match self.read_complete(path) {
             Ok(disk) => disk,
@@ -477,6 +489,21 @@ mod tests {
         assert!(store.rename(Path::new("ok.md"), Path::new("ok.md.")).is_err());
         assert!(store.is_file(Path::new("ok.md")));
         assert!(!store.is_file(Path::new("missing.md")));
+    }
+    #[test]
+    fn only_empty_files_are_removed_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStorage::new(dir.path().to_path_buf());
+        store.create(Path::new("empty.md"), false).unwrap();
+        store.write(Path::new("text.md"), &Rope::from_str("text")).unwrap();
+        store.create(Path::new("folder"), true).unwrap();
+        assert!(!store.remove_empty(Path::new("text.md")).unwrap());
+        assert!(!store.remove_empty(Path::new("folder")).unwrap());
+        assert!(store.remove_empty(Path::new("empty.md")).unwrap());
+        assert!(!store.is_file(Path::new("empty.md")));
+        assert!(store.is_file(Path::new("text.md")));
+        assert!(dir.path().join("folder").is_dir());
+        assert!(store.remove_empty(Path::new("empty.md")).is_err());
     }
     #[test]
     fn listed_folders_are_watched_without_a_recursive_watch() {

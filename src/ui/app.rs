@@ -25,7 +25,7 @@ use crate::{
 mod gui;
 #[path = "title.rs"]
 mod title;
-use title::{PendingRename, TitleEdit};
+use title::{waited_rename, PendingRename, TitleEdit, WaitedRename};
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Motion, Shaping, fontdb};
 use ropey::Rope;
 use std::{
@@ -177,11 +177,15 @@ impl Work {
             None => self.title == Some(tab.id) && matches!(self.operation, FileOp::Create(_)),
         }
     }
-    /// The path that `tab` gets when this operation is done: the new path of a renamed
-    /// file, or the file that a title create makes for the untitled `tab`.
+    /// The path that `tab` gets when this title operation is done: the new path of a file
+    /// that its title renames, or the file that a title create makes for the untitled `tab`.
+    /// The tab strip shows it while the operation runs, because the title already shows
+    /// the new name. A rename from the tree shows the new name only when it is done.
     fn new_path(&self, tab: &Tab) -> Option<&Path> {
         match (&self.operation, &tab.path) {
-            (FileOp::Rename(from, to), Some(path)) if tab.root.as_ref() == Some(&self.root) && path == from => {
+            (FileOp::Rename(from, to), Some(path))
+                if self.title.is_some() && tab.root.as_ref() == Some(&self.root) && path == from =>
+            {
                 Some(to)
             }
             (FileOp::Create(path), None) if self.title == Some(tab.id) => Some(path),
@@ -834,6 +838,9 @@ mod helper_tests {
         assert!(workspace_rename.holds(&inside));
         assert!(!workspace_rename.holds(&outside));
         assert_eq!(workspace_rename.new_path(&outside), None);
+        // A rename from the tree shows the new name only when it is done.
+        assert_eq!(workspace_rename.new_path(&inside), None);
+        assert_eq!(rename("/workspace", Some(2)).new_path(&inside), Some(Path::new("b.md")));
         // A tab without a root is never held by a rename.
         let mut loose = tab(3, "/workspace", "a.md");
         loose.root = None;
@@ -1471,6 +1478,7 @@ impl App {
                 .get(id)
                 // A tab with a name from its title can be creating its file.
                 .is_some_and(|t| t.path.is_none() && t.suggested_name.is_none() && t.document.text.len_chars() == 0)
+                && !self.in_operation(*id)
         });
         let id = reuse.unwrap_or_else(|| self.new_tab(self.active_pane));
         let mut tab = Tab::new(id);
@@ -3230,6 +3238,11 @@ impl App {
                         self.status = "Wait for the whole file to load, then export it.".into();
                         break 'export;
                     }
+                    // A running rename changes the path, and the HTML file goes beside it.
+                    if self.in_operation(tab.id) {
+                        self.status = "Wait until the file operation is done, then export it.".into();
+                        break 'export;
+                    }
                     let (Some(storage), Some(path)) = (&tab.storage, &tab.path) else {
                         self.status = "Save the file first, then export it.".into();
                         break 'export;
@@ -4667,11 +4680,15 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Saved(id, epoch, revision, snapshot, result) => {
                 // A title rename that waited for this save starts before any later save, so
-                // that save waits for the rename and writes to the new path.
+                // that save waits for the rename and writes to the new path. When the save
+                // found that the file changed on disk (the `External` event comes first), the
+                // rename is dropped, like a rename asked for during such a conflict.
+                let mut not_renamed = false;
                 if let Some(rename) = self.pending_renames.remove(&id) {
-                    let moved = self.tabs.get(&id).is_some_and(|tab| tab.path.as_ref() != Some(&rename.from));
-                    if !moved {
-                        self.start_rename(id, rename);
+                    match waited_rename(self.tabs.get(&id), &rename.from) {
+                        WaitedRename::Drop => {}
+                        WaitedRename::Refuse => not_renamed = true,
+                        WaitedRename::Start => self.start_rename(id, rename),
                     }
                 }
                 if let Some(tab) = self.tabs.get_mut(&id) {
@@ -4711,6 +4728,11 @@ impl ApplicationHandler<UserEvent> for App {
                             self.after_save = None;
                             tab.edited = None;
                         }
+                    }
+                    if not_renamed {
+                        self.status = "Not renamed: the file changed on disk. \
+                                       Ctrl+S keeps edits · Ctrl+R loads the disk version"
+                            .into();
                     }
                     self.scan(id, false);
                     if reloaded {
@@ -5671,6 +5693,20 @@ mod tests {
                     assert!(self.app.title_edit.is_none());
                     assert!(self.app.pending_renames.contains_key(&second));
                     assert_eq!(self.app.tabs[&second].document.cursor, 0);
+                    // The old name typed back drops the waiting rename; then ask again.
+                    self.app.begin_title(second);
+                    assert_eq!(self.app.title_edit.as_ref().unwrap().input.text, "Titled note");
+                    self.app.command(Command::SelectAll);
+                    self.app.title_type("second");
+                    self.app.commit_title(false);
+                    assert!(!self.app.pending_renames.contains_key(&second));
+                    assert_eq!(self.app.shown_title(second), "second");
+                    self.app.begin_title(second);
+                    self.app.command(Command::SelectAll);
+                    self.app.title_type("Titled note");
+                    self.app.key(Key::Named(NamedKey::Enter), "enter".into(), None);
+                    assert!(self.app.tabs[&second].saving);
+                    assert!(self.app.pending_renames.contains_key(&second));
                     self.phase = 14;
                 }
                 14 if self.app.tabs[&self.second].path.as_deref() == Some(Path::new("Titled note.md"))
@@ -5691,6 +5727,17 @@ mod tests {
                     assert!(self.app.in_operation(second));
                     self.app.save(second, false);
                     assert!(self.app.waiting_saves.contains(&second));
+                    // While the rename runs, the title refuses every name, also the old one.
+                    self.app.begin_title(second);
+                    assert_eq!(self.app.title_edit.as_ref().unwrap().input.text, "Final");
+                    self.app.command(Command::SelectAll);
+                    self.app.title_type("Titled note");
+                    self.app.commit_title(false);
+                    assert!(self.app.status.starts_with("Not renamed: a rename"), "{}", self.app.status);
+                    // Export waits for the rename, so that the HTML file is not put beside
+                    // the old name.
+                    self.app.command(Command::ExportHtml);
+                    assert!(self.app.status.starts_with("Wait until the file operation"), "{}", self.app.status);
                     self.phase = 15;
                 }
                 15 if self.app.tabs[&self.second].path.as_deref() == Some(Path::new("Final.md"))
@@ -5719,6 +5766,14 @@ mod tests {
                     assert_eq!(self.app.shown_title(fresh), "Fresh note");
                     self.app.save(fresh, false);
                     assert!(self.app.waiting_saves.contains(&fresh));
+                    // While the file is created, an empty title does not take the name away,
+                    // so the tab cannot be used for another file.
+                    self.app.begin_title(fresh);
+                    self.app.command(Command::SelectAll);
+                    self.app.key(Key::Named(NamedKey::Backspace), "backspace".into(), None);
+                    self.app.key(Key::Named(NamedKey::Enter), "enter".into(), None);
+                    assert!(self.app.status.starts_with("Not named: the file of this note"), "{}", self.app.status);
+                    assert_eq!(self.app.tabs[&fresh].suggested_name.as_deref(), Some("Fresh note.md"));
                     self.fresh = fresh;
                     self.phase = 16;
                 }

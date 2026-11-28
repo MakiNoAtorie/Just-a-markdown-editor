@@ -520,7 +520,10 @@ impl EditorView {
             let Some((_, y)) = self.caret(doc.cursor) else {
                 break;
             };
-            let rows = ((y - middle) / row) as i32;
+            // At the top of the text, the first scroll also takes away the title band. A
+            // caret that the band alone holds below the middle stays at the top of the text,
+            // so no text above the view is hidden by a blank strip.
+            let rows = ((y - self.shown_band - middle) / row) as i32;
             let top = self.top;
             if rows != 0 {
                 self.scroll(doc, rows);
@@ -581,13 +584,15 @@ impl EditorView {
         self.shift = 0.;
         let cursor_line = doc.text.char_to_line(doc.cursor);
         let top = self.top.min(doc.text.len_chars());
+        self.shown_band = if top == 0 { self.band } else { 0. };
+        // In a pane lower than the title band, the rows below the band are still laid out,
+        // so Down can move the caret there.
         let bottom = match stop {
             Some(_) => f32::INFINITY,
-            None => rect.height as f32 + settings.font_size * 2.0,
+            None => (rect.height as f32).max(self.shown_band) + settings.font_size * 2.0,
         };
         let stop = stop.unwrap_or(usize::MAX);
         let mut start = top;
-        self.shown_band = if top == 0 { self.band } else { 0. };
         let mut y = self.shown_band;
         while y < bottom && start < stop {
             let line = doc.text.char_to_line(start);
@@ -957,11 +962,19 @@ impl EditorView {
                     .map_or(f32::INFINITY, |t| t.y + t.height);
                 let target_y = if down { (y + settings.font_size * 1.65).min(row_end) + 1. } else { y - 1. };
                 let desired_x = *self.desired_x.get_or_insert(x as i32);
-                if target_y >= 0. && target_y < rect.height as f32 {
+                let shown = target_y < rect.height as f32;
+                // When a scroll did not bring the target row into the pane, a target in the
+                // laid-out rows below it is used. This happens in a pane lower than two rows,
+                // or than the title band and one row. The next layout scrolls to the caret.
+                let laid_out = attempt > 0 && self.tiles.last().is_some_and(|t| target_y < t.y + t.height);
+                if target_y >= 0. && (shown || laid_out) {
                     if let Some(source) =
                         self.hit(rect.x as f32 + desired_x as f32, rect.y as f32 + target_y)
                     {
                         doc.select(source, extend);
+                    }
+                    if !shown {
+                        self.ensure_cursor();
                     }
                     self.vertical = Some((doc.cursor, doc.revision));
                     return;
@@ -1106,6 +1119,11 @@ impl EditorView {
         rows.dedup_by_key(|&mut (start, ..)| start);
         rows
     }
+    /// The count of rows in the tiles that are above the row at `y` (in view coordinates).
+    fn rows_above(&self, y: f32) -> usize {
+        let first_y = self.tiles.first().map_or(0., |t| t.y);
+        self.rows().iter().filter(|&&(.., row_y)| first_y + row_y < y - 0.5).count()
+    }
     pub fn scroll(&mut self, doc: &Document, rows: i32) {
         let len = doc.text.len_chars();
         // `top` can be past the end: the text got shorter, or a restored file is still loading.
@@ -1190,23 +1208,28 @@ impl EditorView {
         }
         // The caret is below the view: scroll down only by the rows it is hidden.
         for _ in 0..8 {
-            let bottom = match self.caret(doc.cursor) {
-                Some((_, y)) => y + row,
+            // The rows above the caret row, which a scroll can take away. A caret below the
+            // tiles has no limit.
+            let (bottom, above) = match self.caret(doc.cursor) {
+                Some((_, y)) => (y + row, self.rows_above(y)),
                 None => match self.tiles.last() {
                     Some(last) => {
                         let gap = line.saturating_sub(last_line(self)) as f32;
-                        last.y + last.height.max(row) + gap * row
+                        (last.y + last.height.max(row) + gap * row, usize::MAX)
                     }
                     None => return,
                 },
             };
-            if bottom <= height {
+            // A pane lower than the title band and one row cuts the caret row. Scrolling
+            // past the caret row would hide the caret, so the cut row stays.
+            if bottom <= height || above == 0 {
                 return;
             }
             let before = self.top;
             // The title band goes away with the first row, so fewer rows are needed.
             let hidden = bottom - height - self.shown_band;
-            self.scroll(doc, (hidden / row).ceil().max(1.) as i32);
+            let rows = ((hidden / row).ceil().max(1.) as usize).min(above);
+            self.scroll(doc, rows as i32);
             if self.top == before {
                 return;
             }
@@ -2106,6 +2129,78 @@ mod tests {
         assert_eq!(view.tiles[0].y, 0.);
         assert_eq!(view.title_top(), None);
         assert!(!view.caret_below_title(doc.cursor));
+    }
+    /// The title band height that `gui.rs` gives for the default font size.
+    fn default_band(settings: &Settings) -> f32 {
+        (settings.font_size * 2. * 1.3).ceil() + 16.
+    }
+    #[test]
+    fn a_pane_lower_than_the_band_and_one_row_keeps_the_caret() {
+        let settings = Settings::default();
+        let band = default_band(&settings);
+        for height in [20, 60, 80, 92] {
+            let (mut doc, blocks, settings, mut view, mut rect) = view_of(&numbered_lines(100), 0);
+            rect.height = height;
+            view.band = band;
+            FONTS.with(|fonts| {
+                let fonts = &mut fonts.borrow_mut();
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                // Typing on line 0 keeps the view at the top, also when the row is cut.
+                for _ in 0..3 {
+                    doc.insert("x");
+                    view.ensure_cursor();
+                    view.layout(&doc, &blocks, &settings, fonts, rect);
+                    assert_eq!(view.top, 0, "height {height}");
+                    assert!(view.caret(doc.cursor).is_some(), "height {height}");
+                }
+                // Down goes to the next line, not to the end of the text.
+                for line in 1..4 {
+                    view.motion(&mut doc, &blocks, &settings, fonts, Motion::Down, false);
+                    view.layout(&doc, &blocks, &settings, fonts, rect);
+                    assert_eq!(doc.text.char_to_line(doc.cursor), line, "height {height}");
+                    let (_, y) = view.caret(doc.cursor).expect("the caret is in the tiles");
+                    assert!(y < height as f32, "height {height}, line {line}: caret y {y}");
+                }
+                // Shift+Down selects one line more, not all the text.
+                let anchor = doc.cursor;
+                view.motion(&mut doc, &blocks, &settings, fonts, Motion::Down, true);
+                assert_eq!((doc.anchor, doc.text.char_to_line(doc.cursor)), (anchor, 4), "height {height}");
+                // Up goes back line by line, to the top of the text with the band.
+                for line in (0..4).rev() {
+                    view.layout(&doc, &blocks, &settings, fonts, rect);
+                    view.motion(&mut doc, &blocks, &settings, fonts, Motion::Up, false);
+                    assert_eq!(doc.text.char_to_line(doc.cursor), line, "height {height}");
+                }
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                assert_eq!(view.top, 0, "height {height}");
+            });
+        }
+    }
+    #[test]
+    fn typewriter_mode_does_not_hide_the_first_lines_behind_the_band() {
+        let (mut doc, blocks, mut settings, mut view, rect) = view_of(&numbered_lines(100), 0);
+        settings.typewriter = true;
+        let row = settings.font_size * 1.65;
+        view.band = default_band(&settings);
+        FONTS.with(|fonts| {
+            let fonts = &mut fonts.borrow_mut();
+            for line in 0..20 {
+                doc.select(doc.text.line_to_char(line), false);
+                view.ensure_cursor();
+                view.layout(&doc, &blocks, &settings, fonts, rect);
+                // Lines 9 and 10 are near the middle with the band shown at the top.
+                if (9..=10).contains(&line) {
+                    assert_eq!(view.top, 0, "line {line}");
+                }
+                // When the view does not start at the top, no blank strip of a band or more
+                // hides the text above it.
+                if view.top > 0 {
+                    assert!(view.tiles[0].y < row, "line {line}: first tile at {}", view.tiles[0].y);
+                }
+                let (_, y) = view.caret(doc.cursor).expect("the caret is in the tiles");
+                assert!((0. ..rect.height as f32).contains(&y), "line {line}: caret y {y}");
+            }
+        });
     }
     #[test]
     fn page_down_from_the_top_counts_the_title_band() {

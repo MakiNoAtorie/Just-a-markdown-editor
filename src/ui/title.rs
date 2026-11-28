@@ -22,6 +22,28 @@ pub(super) struct PendingRename {
     pub generation: u64,
 }
 
+/// What happens to a title rename that waited for a save, when the save is done.
+#[derive(Debug, PartialEq)]
+pub(super) enum WaitedRename {
+    /// The file of the tab has another path now, for example after a rename from the tree.
+    Drop,
+    /// The save found that the file changed on disk, so the file is not renamed.
+    Refuse,
+    /// The rename starts. A closed tab is renamed too: the user asked for the rename.
+    Start,
+}
+
+/// What happens to a title rename from `from` that waited for a save of `tab` (None when the
+/// tab was closed). The `External` event of a save conflict comes before the `Saved` event,
+/// so `tab.external` is set already.
+pub(super) fn waited_rename(tab: Option<&Tab>, from: &Path) -> WaitedRename {
+    match tab {
+        Some(tab) if tab.path.as_deref() != Some(from) => WaitedRename::Drop,
+        Some(tab) if tab.external.is_some() => WaitedRename::Refuse,
+        _ => WaitedRename::Start,
+    }
+}
+
 /// Gives the untitled `tab` the file `path` of folder `root`, which a title create made.
 /// The text of the tab stays; the next save writes it to the file.
 pub(super) fn attach_created(tab: &mut Tab, root: PathBuf, path: PathBuf, storage: Arc<LocalStorage>) {
@@ -39,6 +61,15 @@ pub(super) fn attach_created(tab: &mut Tab, root: PathBuf, path: PathBuf, storag
 /// cannot keep are removed.
 fn empty_title(title: &str) -> bool {
     title.trim().trim_end_matches(['.', ' ']).is_empty()
+}
+
+/// The file name that the title `draft` gives an untitled note: None for an empty title,
+/// or the reason why the title cannot be a file name.
+fn untitled_name(draft: &str) -> Result<Option<String>, &'static str> {
+    match empty_title(draft) {
+        true => Ok(None),
+        false => workspace::title_file_name(draft, None).map(Some),
+    }
 }
 
 /// Commands that change the text. While the title has focus they do nothing, because the
@@ -60,6 +91,40 @@ fn edits_text(command: Command) -> bool {
             | Command::Indent
             | Command::Outdent
     )
+}
+
+/// What a title commit does with the file of a tab.
+#[derive(Debug, PartialEq)]
+enum TitleRename {
+    /// The file is not renamed, for the given reason.
+    Refuse(&'static str),
+    /// The name did not change. A rename that waits for a save is dropped.
+    Keep,
+    /// The rename starts when the running save is done.
+    AfterSave,
+    /// The rename starts now.
+    Now,
+}
+
+/// What a title commit does when it renames the file of `tab` to `name`. `in_operation` is
+/// true while a rename or delete of the file runs: then every name is refused, also the old
+/// one, because the running rename still changes the name.
+fn title_rename(tab: &Tab, name: &str, in_operation: bool) -> TitleRename {
+    if in_operation {
+        TitleRename::Refuse("a rename or delete of this file is still running.")
+    } else if name == tab.name() {
+        TitleRename::Keep
+    } else if tab.external.is_some() {
+        TitleRename::Refuse("the file changed on disk. Keep your edits or load the disk version first.")
+    } else if tab.loading {
+        TitleRename::Refuse("the file is still loading.")
+    } else if tab.failed {
+        TitleRename::Refuse("the file did not load completely.")
+    } else if tab.saving {
+        TitleRename::AfterSave
+    } else {
+        TitleRename::Now
+    }
 }
 
 impl App {
@@ -150,24 +215,7 @@ impl App {
                 return true;
             }
         };
-        if name == old_name {
-            return true;
-        }
-        let refusal = if tab.external.is_some() {
-            Some("the file changed on disk. Keep your edits or load the disk version first.")
-        } else if tab.loading {
-            Some("the file is still loading.")
-        } else if tab.failed {
-            Some("the file did not load completely.")
-        } else if self.in_operation(edit.tab) {
-            Some("a rename or delete of this file is still running.")
-        } else {
-            None
-        };
-        if let Some(refusal) = refusal {
-            self.status = format!("Not renamed: {refusal}");
-            return true;
-        }
+        let plan = title_rename(tab, &name, self.in_operation(edit.tab));
         // A tab outside the workspace renames its file through its own folder.
         let (Some(storage), Some(root)) = (tab.storage.clone(), tab.root.clone()) else {
             return true;
@@ -179,13 +227,22 @@ impl App {
             storage,
             generation: self.generation,
         };
-        if tab.saving {
-            // A rename now would move the file while the save writes it.
-            self.pending_renames.insert(edit.tab, rename);
-            self.status = "The file is renamed when the save is done.".into();
-        } else {
-            self.start_rename(edit.tab, rename);
+        match plan {
+            TitleRename::Refuse(refusal) => self.status = format!("Not renamed: {refusal}"),
+            TitleRename::Keep => {
+                // The old name typed back cancels a rename that waits for the save.
+                if self.pending_renames.remove(&edit.tab).is_some() {
+                    self.status = format!("The file keeps the name {old_name}.");
+                }
+            }
+            TitleRename::AfterSave => {
+                // A rename now would move the file while the save writes it.
+                self.pending_renames.insert(edit.tab, rename);
+                self.status = "The file is renamed when the save is done.".into();
+            }
+            TitleRename::Now => self.start_rename(edit.tab, rename),
         }
+        // The tab strip and the window title show the new name, or the old name again.
         self.title();
         true
     }
@@ -201,15 +258,21 @@ impl App {
         if edit.input.text == edit.original && (!explicit || self.in_operation(id)) {
             return true;
         }
-        if empty_title(&edit.input.text) {
-            if let Some(tab) = self.tabs.get_mut(&id) {
-                tab.suggested_name = None;
-            }
-            self.title();
+        // While the file is created, the name stays. Without a name, the tab could be used
+        // for another file before the create is done.
+        if self.in_operation(id) {
+            self.status = "Not named: the file of this note is still being created.".into();
             return true;
         }
-        let name = match workspace::title_file_name(&edit.input.text, None) {
-            Ok(name) => name,
+        let name = match untitled_name(&edit.input.text) {
+            Ok(Some(name)) => name,
+            Ok(None) => {
+                if let Some(tab) = self.tabs.get_mut(&id) {
+                    tab.suggested_name = None;
+                }
+                self.title();
+                return true;
+            }
             Err(problem) if explicit => {
                 self.status = problem.into();
                 self.title_edit = Some(edit);
@@ -221,15 +284,8 @@ impl App {
                 return true;
             }
         };
-        let refusal = if self.in_operation(id) {
-            Some("the file of this note is still being created.")
-        } else if self.save_dialog == Some(id) {
-            Some("finish the open Save as dialog first.")
-        } else {
-            None
-        };
-        if let Some(refusal) = refusal {
-            self.status = format!("Not named: {refusal}");
+        if self.save_dialog == Some(id) {
+            self.status = "Not named: finish the open Save as dialog first.".into();
             return true;
         }
         if let Some(tab) = self.tabs.get_mut(&id) {
@@ -271,6 +327,18 @@ impl App {
             return;
         };
         if tab.path.is_some() {
+            // The tab got another file while the create ran, so the new file belongs to no
+            // tab. It is still empty, so it is removed again; a tab that opened it keeps it.
+            let open = self
+                .tabs
+                .values()
+                .any(|tab| tab.root.as_ref() == Some(&root) && tab.path.as_ref() == Some(&path));
+            if !open {
+                // At worst, for example when the app quits first, the empty file stays.
+                std::thread::spawn(move || {
+                    let _ = storage.remove_empty(&path);
+                });
+            }
             return;
         }
         attach_created(tab, root, path, storage);
@@ -279,6 +347,31 @@ impl App {
             self.save(id, false);
         }
         self.watch_tab(id);
+    }
+    /// True when the focused title belongs to an untitled tab.
+    fn untitled_title(&self) -> bool {
+        let edit = self.title_edit.as_ref();
+        edit.is_some_and(|edit| self.tabs.get(&edit.tab).is_some_and(|tab| tab.path.is_none()))
+    }
+    /// Ends the title edit of an untitled note for Save as. A changed title names the note,
+    /// so the Save as dialog suggests that name, but no file is made. While the file of the
+    /// note is created, the name stays as it is.
+    fn title_to_save_as(&mut self) {
+        let Some(edit) = self.title_edit.take() else {
+            return;
+        };
+        if edit.input.text != edit.original && !self.in_operation(edit.tab) {
+            match untitled_name(&edit.input.text) {
+                Ok(name) => {
+                    if let Some(tab) = self.tabs.get_mut(&edit.tab) {
+                        tab.suggested_name = name;
+                    }
+                }
+                Err(problem) => self.status = format!("Not named: {problem}"),
+            }
+        }
+        self.title();
+        self.redraw();
     }
     /// Starts the title rename of tab `id`. Saves of the tab wait for it and then write to
     /// the new path.
@@ -355,6 +448,12 @@ impl App {
                 true
             }
             command if edits_text(command) => true,
+            // Save as of an untitled note opens its dialog with the name from the title. It
+            // does not make the file in the workspace first, as Enter does.
+            Command::SaveAs if self.untitled_title() => {
+                self.title_to_save_as();
+                false
+            }
             // These change the view only; the title keeps the focus.
             Command::ToggleTree | Command::ToggleOutline | Command::ToggleMarkers | Command::Focus | Command::WordCount => false,
             _ => {
@@ -486,6 +585,45 @@ mod tests {
         assert_eq!(tab.name(), "Plan.md");
         tab.suggested_name = None;
         assert_eq!(tab.name(), "Untitled.md");
+    }
+    #[test]
+    fn title_commits_refuse_or_wait_in_the_right_order() {
+        let mut tab = Tab::new(1);
+        tab.path = Some("a.md".into());
+        assert_eq!(title_rename(&tab, "b.md", false), TitleRename::Now);
+        assert_eq!(title_rename(&tab, "a.md", false), TitleRename::Keep);
+        // During a save the rename waits; the old name typed back drops the waiting rename.
+        tab.saving = true;
+        assert_eq!(title_rename(&tab, "b.md", false), TitleRename::AfterSave);
+        assert_eq!(title_rename(&tab, "a.md", false), TitleRename::Keep);
+        // While a rename or delete runs, every name is refused, also the old one.
+        assert!(matches!(title_rename(&tab, "a.md", true), TitleRename::Refuse(_)));
+        assert!(matches!(title_rename(&tab, "b.md", true), TitleRename::Refuse(_)));
+        tab.saving = false;
+        tab.external = Some(Rope::from_str("disk"));
+        assert!(matches!(title_rename(&tab, "b.md", false), TitleRename::Refuse(_)));
+        assert_eq!(title_rename(&tab, "a.md", false), TitleRename::Keep);
+        tab.external = None;
+        tab.loading = true;
+        assert!(matches!(title_rename(&tab, "b.md", false), TitleRename::Refuse(_)));
+    }
+    #[test]
+    fn a_waiting_rename_starts_only_without_a_conflict() {
+        let mut tab = Tab::new(1);
+        tab.path = Some("a.md".into());
+        let from = Path::new("a.md");
+        assert_eq!(waited_rename(Some(&tab), from), WaitedRename::Start);
+        assert_eq!(waited_rename(None, from), WaitedRename::Start);
+        tab.external = Some(Rope::from_str("disk"));
+        assert_eq!(waited_rename(Some(&tab), from), WaitedRename::Refuse);
+        tab.path = Some("moved.md".into());
+        assert_eq!(waited_rename(Some(&tab), from), WaitedRename::Drop);
+    }
+    #[test]
+    fn untitled_titles_give_a_name_none_or_a_reason() {
+        assert_eq!(untitled_name("Plan"), Ok(Some("Plan.md".into())));
+        assert_eq!(untitled_name(" . "), Ok(None));
+        assert!(untitled_name("con").is_err());
     }
     #[test]
     fn empty_titles_give_no_name() {
