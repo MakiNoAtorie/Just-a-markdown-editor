@@ -1,4 +1,4 @@
-use just_a_markdown_editor::{
+use mdmaki::{
     core::{buffer::Document, config::Settings, markdown::BlockIndex},
     platform,
     render::{CpuRenderer, Rect},

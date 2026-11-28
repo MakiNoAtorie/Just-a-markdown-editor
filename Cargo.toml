@@ -1,5 +1,5 @@
 [package]
-name = "just-a-markdown-editor"
+name = "mdmaki"
 version = "0.1.0"
 edition = "2024"
 description = "A small native Markdown editor"

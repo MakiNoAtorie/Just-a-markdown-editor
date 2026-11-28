@@ -1,13 +1,13 @@
-# Just a markdown editor
+# MDMaki
 
 A portable native Rust Markdown editor for Windows 10/11. It uses winit, cosmic-text and softbuffer to draw on the CPU, with no webview or GUI framework.
 
 ## Run
 
-Double-click `dist/Just a markdown editor.exe`, or pass a Markdown file:
+Double-click `dist/MDMaki.exe`, or pass a Markdown file:
 
 ```powershell
-& './dist/Just a markdown editor.exe' './examples/welcome.md'
+& './dist/MDMaki.exe' './examples/welcome.md'
 ```
 
 Everything is reachable with the mouse. The menu bar (File, Edit, Format, View, Help) lists every command with its shortcut and also opens from the keyboard: hold **Alt** to see the underlined letters, press **Alt+F** for File, then use the arrow keys, **Enter** and **Esc**. Right-click opens context menus in the editor, the folder tree and on tabs. The toolbar lights up the formatting at the cursor (bold, italic, lists, heading level), and resting on any button shows a tooltip with its shortcut.
@@ -36,7 +36,7 @@ The 33 tests cover Unicode and line endings, undo and saved-state tracking, list
 
 The release benchmark uses 1 MiB, 100 MiB and 10 MiB single-line fixtures at 1100x760 and 2560x1440. Each case includes a full block index and measures 220 warmed edit and scroll samples through viewport parsing, shaping, CPU rasterization and framebuffer copy. `performance-results.json` records results and fails the gate above 5 ms per edit or a 60 Hz scroll budget. OS presentation, background scanning, display latency and truly cold disk caches are outside that benchmark.
 
-`just-a-markdown-editor --measure-startup` presents a native first frame, prints process-internal startup timing and exits. Idle uses an event-driven wait loop, with no animation or continuous redraw timer.
+`mdmaki --measure-startup` presents a native first frame, prints process-internal startup timing and exits. Idle uses an event-driven wait loop, with no animation or continuous redraw timer.
 
 ## Implementation limits
 

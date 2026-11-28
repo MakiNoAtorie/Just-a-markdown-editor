@@ -12,5 +12,5 @@ if ($Test) { & $taskCargo test --locked; if ($LASTEXITCODE -ne 0) { throw 'Tests
 & $taskCargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot 'dist') | Out-Null
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'target\release\just-a-markdown-editor.exe') -Destination (Join-Path $PSScriptRoot 'dist\Just a markdown editor.exe')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'target\release\mdmaki.exe') -Destination (Join-Path $PSScriptRoot 'dist\MDMaki.exe')
 if ($Benchmark) { & (Join-Path $PSScriptRoot 'target\release\performance-check.exe'); if ($LASTEXITCODE -ne 0) { throw 'Performance gate failed. See performance-results.json.' } }

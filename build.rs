@@ -12,7 +12,7 @@ fn main() {
     }
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("icon.res");
     fs::write(&path, resource_file()).unwrap();
-    println!("cargo:rustc-link-arg-bin=just-a-markdown-editor={}", path.display());
+    println!("cargo:rustc-link-arg-bin=mdmaki={}", path.display());
 }
 
 // Returns (background coverage, accent coverage) at a point in the unit square.

@@ -1,4 +1,4 @@
-# Just a markdown editor
+# MDMaki
 
 Native Rust Markdown editor for Windows (winit + softbuffer + cosmic-text, CPU drawing, no webview). Offline only; Markdown files are the only storage. Cloud sync was discarded.
 

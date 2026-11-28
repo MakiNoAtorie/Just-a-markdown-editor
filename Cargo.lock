@@ -740,7 +740,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "just-a-markdown-editor"
+name = "mdmaki"
 version = "0.1.0"
 dependencies = [
  "arboard",

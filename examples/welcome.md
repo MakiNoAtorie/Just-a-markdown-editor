@@ -1,4 +1,4 @@
-# Just a markdown editor
+# MDMaki
 
 A little space to think, write, and keep your notes as plain Markdown.
 

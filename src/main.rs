@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use just_a_markdown_editor::ui::app::{App, UserEvent};
+use mdmaki::ui::app::{App, UserEvent};
 use std::time::Instant;
 use winit::event_loop::{ControlFlow, EventLoop};
 

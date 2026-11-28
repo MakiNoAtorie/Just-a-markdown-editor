@@ -1,6 +1,6 @@
 # Markdown Editor: Build Spec
 
-App name: Just a markdown editor.
+App name: MDMaki.
 
 ## 1. Goal
 

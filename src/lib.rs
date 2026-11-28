@@ -3,4 +3,4 @@ pub mod platform;
 pub mod render;
 pub mod ui;
 
-pub const APP_NAME: &str = "Just a markdown editor";
+pub const APP_NAME: &str = "MDMaki";
