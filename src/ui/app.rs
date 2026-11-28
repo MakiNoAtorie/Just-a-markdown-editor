@@ -48,7 +48,8 @@ pub enum UserEvent {
     TabChanged(u64),
     Chosen(Option<PathBuf>, Choose),
     Read(u64, ReadEvent),
-    Saved(u64, u64, Rope, Result<(), String>),
+    /// Tab id, disk epoch and revision of the saved snapshot, the snapshot, and the result.
+    Saved(u64, u64, u64, Rope, Result<(), String>),
     Indexed(u64, u64, u64, BlockIndex),
     Fonts(fontdb::Database),
     Watched(u64, notify::RecommendedWatcher),
@@ -63,7 +64,8 @@ pub enum UserEvent {
     Error(String),
     /// True for the final write before quit.
     SessionSaved(bool, Result<(), String>),
-    Replaced(u64, u64, u64, Rope),
+    /// Tab id, disk epoch and revision of the searched text, and what changed (`None`: no matches).
+    Replaced(u64, u64, u64, Option<workspace::Replacement>),
     ConfigWatch(notify::RecommendedWatcher),
     ConfigChanged,
     SettingsUpdated(Result<Settings, String>),
@@ -177,6 +179,11 @@ pub struct App {
     outline_width: f32,
     closed: Vec<SessionTab>,
     overlay: Option<Overlay>,
+    /// The text that the find bar results come from: (tab id, disk epoch, revision, loading).
+    find_source: Option<(u64, u64, u64, bool)>,
+    /// Select the current result when find results arrive. False when the search runs again
+    /// only because the text changed, so the caret stays where the user put it.
+    find_preview: bool,
     hits: Vec<(Rect, Hit)>,
     pane_rects: Vec<(u64, Rect)>,
     drag: Option<Drag>,
@@ -236,6 +243,63 @@ fn word_bounds(text: &Rope, pos: usize) -> (usize, usize) {
         end += 1;
     }
     (start, end)
+}
+/// Whether the char at `index` is the mark of a task box (`[ ]`, `[x]` or `[X]`), and if the
+/// box is checked. Click targets come from the last frame, so the text can have changed since.
+fn task_mark(text: &Rope, index: usize) -> Option<bool> {
+    if index == 0 || index + 1 >= text.len_chars() {
+        return None;
+    }
+    let mark = text.char(index);
+    let boxed = text.char(index - 1) == '[' && text.char(index + 1) == ']';
+    (boxed && matches!(mark, ' ' | 'x' | 'X')).then_some(mark != ' ')
+}
+/// The char range of a find result row.
+fn match_range(row: &Row) -> Option<(usize, usize)> {
+    match &row.action {
+        Action::Match(found) => Some((found.start, found.end)),
+        _ => None,
+    }
+}
+/// Index of the match to go to from char `from`: the first match that starts at or after it,
+/// or, going back, the last match that ends at or before it. Wraps around at both ends.
+/// `ranges` must be sorted and must not be empty.
+fn next_match(ranges: &[(usize, usize)], from: usize, forward: bool) -> usize {
+    if forward {
+        let index = ranges.partition_point(|&(start, _)| start < from);
+        if index == ranges.len() { 0 } else { index }
+    } else {
+        let index = ranges.partition_point(|&(_, end)| end <= from);
+        if index == 0 { ranges.len() - 1 } else { index - 1 }
+    }
+}
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+    #[test]
+    fn task_mark_needs_a_box_around_the_mark() {
+        let text = Rope::from_str("- [ ] a\n- [x] b\n- [X]\n[y] x");
+        assert_eq!(task_mark(&text, 3), Some(false));
+        assert_eq!(task_mark(&text, 11), Some(true));
+        assert_eq!(task_mark(&text, 19), Some(true));
+        assert_eq!(task_mark(&text, 23), None);
+        assert_eq!(task_mark(&text, 0), None);
+        assert_eq!(task_mark(&text, 6), None);
+        assert_eq!(task_mark(&text, text.len_chars()), None);
+        assert_eq!(task_mark(&text, 10_000), None);
+    }
+    #[test]
+    fn next_match_goes_from_the_caret_and_wraps() {
+        let ranges = [(2, 5), (10, 13), (20, 23)];
+        assert_eq!(next_match(&ranges, 0, true), 0);
+        assert_eq!(next_match(&ranges, 10, true), 1);
+        assert_eq!(next_match(&ranges, 11, true), 2);
+        assert_eq!(next_match(&ranges, 21, true), 0);
+        assert_eq!(next_match(&ranges, 13, false), 1);
+        assert_eq!(next_match(&ranges, 12, false), 0);
+        assert_eq!(next_match(&ranges, 4, false), 2);
+        assert_eq!(next_match(&ranges, 99, false), 2);
+    }
 }
 impl App {
     pub fn new(proxy: EventLoopProxy<UserEvent>, started: Instant) -> Self {
@@ -303,6 +367,8 @@ impl App {
             outline_width: 200.,
             closed: Vec::new(),
             overlay: None,
+            find_source: None,
+            find_preview: true,
             hits: Vec::new(),
             pane_rects: Vec::new(),
             drag: None,
@@ -665,6 +731,8 @@ impl App {
             return;
         };
         tab.disk_epoch += 1;
+        // The text comes from a complete read, so an earlier failed load no longer blocks saves.
+        tab.failed = false;
         let cursor = tab.document.cursor;
         let old = std::mem::replace(&mut tab.document, crate::core::buffer::Document::new(text));
         std::thread::spawn(move || drop(old));
@@ -823,7 +891,7 @@ impl App {
             } else {
                 storage.write(&path, &snapshot).map_err(|e| e.to_string())
             };
-            let _ = proxy.send_event(UserEvent::Saved(id, revision, snapshot, result));
+            let _ = proxy.send_event(UserEvent::Saved(id, epoch, revision, snapshot, result));
         });
     }
     fn close_tab(&mut self, id: u64, discard: bool) {
@@ -1088,6 +1156,10 @@ impl App {
                             tab.path.clone().unwrap_or_default(),
                         )
                     });
+                if matches!(kind, Kind::Find | Kind::Replace) {
+                    self.find_source = self.find_key();
+                    self.find_preview = true;
+                }
                 if let Some(overlay) = &mut self.overlay {
                     overlay.version = version;
                     overlay.pending = true;
@@ -1325,21 +1397,78 @@ impl App {
             .unwrap_or_default()
     }
     fn step_match(&mut self, delta: i32) {
+        if !self.find_current() {
+            self.refresh_stale_find();
+            return;
+        }
+        let selection = self
+            .active_id()
+            .and_then(|id| self.tabs.get(&id))
+            .map(|tab| tab.document.selection());
         let Some(overlay) = &mut self.overlay else {
             return;
         };
         let count = overlay.rows.len() as i32;
         if count > 0 {
-            overlay.selected = (overlay.selected as i32 + delta).rem_euclid(count) as usize;
+            let shown = overlay.rows.get(overlay.selected).and_then(match_range);
+            overlay.selected = match selection {
+                // The caret moved away from the shown match: go on from the caret.
+                Some(range) if shown != Some((range.start, range.end)) => {
+                    let ranges: Vec<_> = overlay.rows.iter().filter_map(match_range).collect();
+                    let from = if delta > 0 { range.end } else { range.start };
+                    next_match(&ranges, from, delta > 0)
+                }
+                _ => (overlay.selected as i32 + delta).rem_euclid(count) as usize,
+            };
             overlay.reveal();
         }
         self.preview_match();
+    }
+    /// Identifies the text of the active tab, to tell if find results still belong to it.
+    /// While a file loads, chunks only add text at the end, so the results stay valid until
+    /// the load is done.
+    fn find_key(&self) -> Option<(u64, u64, u64, bool)> {
+        let id = self.active_id()?;
+        let tab = self.tabs.get(&id)?;
+        Some((id, tab.disk_epoch, tab.document.revision, tab.loading))
+    }
+    /// False when the find bar results come from another tab or from older text.
+    fn find_current(&self) -> bool {
+        match &self.overlay {
+            Some(overlay) if overlay.docked() && !overlay.query.is_empty() => {
+                self.find_source == self.find_key()
+            }
+            _ => true,
+        }
+    }
+    /// Searches again after the text or the active tab changed, and keeps the caret.
+    /// A search that still runs is checked again when its results arrive.
+    fn refresh_stale_find(&mut self) {
+        if self.overlay.as_ref().is_some_and(|o| o.pending) {
+            return;
+        }
+        self.refresh_overlay();
+        self.find_preview = false;
+    }
+    /// Ranges to highlight in the active tab. Results for other text are not drawn; they
+    /// start a new search instead.
+    fn find_highlights(&mut self) -> Vec<(usize, usize)> {
+        if !self.find_current() {
+            self.refresh_stale_find();
+            return Vec::new();
+        }
+        match &self.overlay {
+            Some(overlay) if !overlay.query.is_empty() => {
+                overlay.rows.iter().filter_map(match_range).collect()
+            }
+            _ => Vec::new(),
+        }
     }
     fn preview_match(&mut self) {
         let Some(overlay) = &self.overlay else {
             return;
         };
-        if !matches!(overlay.kind, Kind::Find | Kind::Replace) {
+        if !matches!(overlay.kind, Kind::Find | Kind::Replace) || !self.find_current() {
             return;
         }
         let Some(Action::Match(found)) = overlay.rows.get(overlay.selected).map(|r| r.action.clone())
@@ -1549,16 +1678,19 @@ impl App {
         let Some(id) = self.editable_id() else {
             return;
         };
+        let current = self.find_current();
         let Some(tab) = self.tabs.get_mut(&id) else {
             return;
         };
         if all {
             let snapshot = tab.document.text.clone();
             let (revision, epoch) = (tab.document.revision, tab.disk_epoch);
+            let carets = [tab.document.cursor, tab.document.anchor];
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
-                let text = workspace::replace_all(&snapshot.to_string(), &query, &replacement, case);
-                let _ = proxy.send_event(UserEvent::Replaced(id, epoch, revision, Rope::from_str(&text)));
+                let text = snapshot.to_string();
+                let result = workspace::replace_all(&text, &query, &replacement, case, carets);
+                let _ = proxy.send_event(UserEvent::Replaced(id, epoch, revision, result));
             });
             self.status = "Replacing all matches…".into();
             self.redraw();
@@ -1568,9 +1700,11 @@ impl App {
             self.note("Pick a match from the list first.");
             return;
         };
-        let current = (found.end <= tab.document.text.len_chars() && found.start <= found.end)
+        let at_match = (current
+            && found.end <= tab.document.text.len_chars()
+            && found.start <= found.end)
             .then(|| tab.document.text.slice(found.start..found.end).to_string());
-        let same = current.is_some_and(|text| {
+        let same = at_match.is_some_and(|text| {
             if case { text == query } else { text.eq_ignore_ascii_case(&query) }
         });
         if same {
@@ -1864,7 +1998,10 @@ impl App {
             Command::Reload => {
                 if let Some(id) = self.active_id() {
                     let tab = self.tabs.get_mut(&id).unwrap();
-                    if let Some(text) = tab.external.take() {
+                    if tab.saving {
+                        // The running save would be applied to the disk version.
+                        self.status = "Wait until the save is done, then load the disk version.".into();
+                    } else if let Some(text) = tab.external.take() {
                         tab.edited = None;
                         self.load_disk(id, text);
                     } else {
@@ -2005,17 +2142,29 @@ impl App {
             Command::WordCount => {
                 if let Some(tab) = active.and_then(|id| self.tabs.get(&id)) {
                     let doc = &tab.document;
-                    let range = doc.selection();
-                    let (text, what) = if range.is_empty() {
-                        (doc.text.slice(..), "")
+                    let selection = doc.selection();
+                    let (range, what) = if selection.is_empty() {
+                        (0..doc.text.len_chars(), "")
                     } else {
-                        (doc.text.slice(range), " selected")
+                        (selection, " selected")
                     };
-                    self.status = format!(
-                        "{} words · {} characters{what}",
-                        crate::core::buffer::word_count(text),
-                        text.len_chars()
-                    );
+                    // Counting a big file takes a while, so it runs on a thread.
+                    let big = range.len() > 1_000_000;
+                    let text = doc.text.clone();
+                    let count = move || {
+                        let text = text.slice(range);
+                        let words = crate::core::buffer::word_count(text);
+                        format!("{words} words · {} characters{what}", text.len_chars())
+                    };
+                    if big {
+                        self.status = "Counting words…".into();
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            let _ = proxy.send_event(UserEvent::Error(count()));
+                        });
+                    } else {
+                        self.status = count();
+                    }
                 }
             }
             Command::ExportHtml => 'export: {
@@ -2042,10 +2191,13 @@ impl App {
                             | pulldown_cmark::Options::ENABLE_TASKLISTS;
                         let source = text.to_string();
                         pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new_ext(&source, options));
-                        // create_new refuses an existing file, so an earlier export is never overwritten.
-                        let result = storage
-                            .create(&path, false)
-                            .and_then(|()| storage.write(&path, &Rope::from_str(&html)));
+                        // An earlier export is never overwritten. The write is atomic, so a failed
+                        // export leaves no empty or partial file that would block the next one.
+                        let result = if storage.is_file(&path) {
+                            Err(std::io::ErrorKind::AlreadyExists.into())
+                        } else {
+                            storage.write(&path, &Rope::from_str(&html))
+                        };
                         let message = match result {
                             Ok(()) => format!("Exported {}", path.display()),
                             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -2112,9 +2264,19 @@ impl App {
             }
             Command::RenameFile => {
                 if let Some(path) = self.target_path() {
-                    let mut overlay = Overlay::new(Kind::Rename(path.clone()));
-                    overlay.query = path.to_string_lossy().replace('\\', "/");
-                    self.overlay = Some(overlay);
+                    // A pending or running save would still write to the old path.
+                    if self.tabs.values().any(|t| {
+                        t.root == self.root
+                            && t.path.as_ref().is_some_and(|p| p.starts_with(&path))
+                            && (t.saving || t.document.dirty())
+                    }) {
+                        self.status =
+                            "Save or close your edits before renaming this file or folder.".into();
+                    } else {
+                        let mut overlay = Overlay::new(Kind::Rename(path.clone()));
+                        overlay.query = path.to_string_lossy().replace('\\', "/");
+                        self.overlay = Some(overlay);
+                    }
                 } else {
                     self.status = "Click a file or folder in the tree first.".into();
                 }
@@ -2908,7 +3070,12 @@ impl App {
             return;
         };
         if count == 1 && !tab.loading {
-            if let Some((index, checked)) = tab.view.checkbox_at(x as f32, y as f32) {
+            let index = tab.view.checkbox_at(x as f32, y as f32).map(|(index, _)| index);
+            // The box positions come from the last frame: toggle only if the text still has a
+            // task box there, and use the mark in the text, not the drawn one.
+            if let Some((index, checked)) =
+                index.and_then(|i| task_mark(&tab.document.text, i).map(|checked| (i, checked)))
+            {
                 tab.document
                     .replace(index..index + 1, if checked { " " } else { "x" });
                 self.edited(id);
@@ -3161,6 +3328,13 @@ impl App {
             .iter()
             .rposition(|(rect, _)| contains(*rect, position.x, position.y));
         if top != self.hover {
+            // The pointer moved to another menu item: mouse hover takes over from the
+            // keyboard highlight.
+            if let Some(popup) = &mut self.popup {
+                if top.is_some_and(|index| !matches!(self.hits[index].1, Hit::Do(Act::Dismiss))) {
+                    popup.selected = None;
+                }
+            }
             self.hover = top;
             self.hover_since = Some(Instant::now());
             self.update_cursor();
@@ -3380,10 +3554,23 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            UserEvent::Saved(id, revision, snapshot, result) => {
+            UserEvent::Saved(id, epoch, revision, snapshot, result) => {
                 if let Some(tab) = self.tabs.get_mut(&id) {
                     tab.saving = false;
+                    // True when a clean disk version replaced the text while the save ran.
+                    let mut reloaded = false;
                     match result {
+                        // The snapshot and revision belong to the replaced text, so they must
+                        // not mark this text as saved. Compare with the disk again instead.
+                        Ok(()) if tab.disk_epoch != epoch => {
+                            if tab.document.dirty() {
+                                // A later save compares with the disk and finds any conflict.
+                                tab.edited = Some(Instant::now());
+                            } else {
+                                reloaded = true;
+                            }
+                            self.status = "Saved".into();
+                        }
                         Ok(()) => {
                             tab.document.mark_saved(revision, snapshot);
                             tab.guard_save = true;
@@ -3401,6 +3588,9 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                     self.scan(id, false);
+                    if reloaded {
+                        self.check_external(id);
+                    }
                     if let Some(after) = self.after_save.clone() {
                         let done = match after {
                             Kind::Close(id) => {
@@ -3487,15 +3677,33 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Rows(version, rows) => {
-                if let Some(overlay) = &mut self.overlay {
-                    if overlay.version == version {
-                        overlay.rows = rows;
-                        overlay.pending = false;
-                        overlay.selected =
-                            overlay.selected.min(overlay.rows.len().saturating_sub(1));
+                let arrived = self.overlay.as_mut().filter(|o| o.version == version).map(|overlay| {
+                    overlay.rows = rows;
+                    overlay.pending = false;
+                    overlay.selected = overlay.selected.min(overlay.rows.len().saturating_sub(1));
+                    overlay.docked()
+                });
+                if arrived == Some(true) {
+                    if !self.find_current() {
+                        // The text or the active tab changed during the search.
+                        self.refresh_stale_find();
+                    } else if self.find_preview {
+                        self.preview_match();
+                    } else {
+                        // Show the count from the caret, and leave the caret where it is.
+                        let from = self
+                            .active_id()
+                            .and_then(|id| self.tabs.get(&id))
+                            .map_or(0, |tab| tab.document.selection().start);
+                        if let Some(overlay) = &mut self.overlay {
+                            let ranges: Vec<_> = overlay.rows.iter().filter_map(match_range).collect();
+                            if !ranges.is_empty() {
+                                overlay.selected = next_match(&ranges, from, true);
+                                overlay.reveal();
+                            }
+                        }
                     }
                 }
-                self.preview_match();
             }
             UserEvent::Config(settings, session, error) => {
                 {
@@ -3605,16 +3813,26 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             },
             UserEvent::Error(error) => self.status = error,
-            UserEvent::Replaced(id, epoch, revision, text) => {
+            UserEvent::Replaced(id, epoch, revision, result) => {
                 if let Some(tab) = self.tabs.get_mut(&id) {
-                    if tab.document.revision == revision && tab.disk_epoch == epoch {
-                        let end = tab.document.text.len_chars();
-                        tab.document.replace_rope(0..end, text);
-                        self.edited(id);
-                        self.refresh_overlay();
-                    } else {
+                    if tab.document.revision != revision || tab.disk_epoch != epoch {
                         self.status =
                             "The document changed during replace-all. Please run it again.".into();
+                    } else if let Some(done) = result {
+                        // One edit, so one undo step, that covers only the first to the last match.
+                        let doc = &mut tab.document;
+                        doc.replace_rope(done.range, done.text);
+                        let len = doc.text.len_chars();
+                        doc.cursor = done.carets[0].min(len);
+                        doc.anchor = done.carets[1].min(len);
+                        self.edited(id);
+                        // Search again, but do not move the caret to a result.
+                        self.refresh_overlay();
+                        self.find_preview = false;
+                        let noun = if done.count == 1 { "match" } else { "matches" };
+                        self.status = format!("Replaced {} {noun}.", done.count);
+                    } else {
+                        self.status = "No matches to replace.".into();
                     }
                 }
             }
@@ -3777,6 +3995,19 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(false) => {
                 self.drag = None;
                 self.modifiers = ModifiersState::empty();
+                // Paint again so a tab drag ghost or a tooltip does not stay on screen.
+                self.hover_since = None;
+                self.redraw();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                // Forget the pointer so no control stays highlighted. A drag keeps it,
+                // because the window still gets the pointer moves while a button is held.
+                if self.drag.is_none() {
+                    self.mouse = PhysicalPosition::new(-1e6, -1e6);
+                    self.hover = None;
+                    self.hover_since = None;
+                    self.redraw();
+                }
             }
             _ => {}
         }
