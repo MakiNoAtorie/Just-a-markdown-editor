@@ -179,6 +179,11 @@ impl CpuRenderer {
             width: self.width,
             height: self.height,
         });
+        // A rect outside the window clips to an empty rect whose x or y can still be
+        // out of range, so slicing with it would panic.
+        if clipped.width == 0 || clipped.height == 0 {
+            return;
+        }
         for row in clipped.y.max(0)..clipped.y.max(0) + clipped.height as i32 {
             let start = row as usize * self.width as usize + clipped.x.max(0) as usize;
             for pixel in &mut self.pixels[start..start + clipped.width as usize] {
@@ -228,5 +233,42 @@ impl CpuRenderer {
             radius.saturating_sub(1),
             fill,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn renderer() -> CpuRenderer {
+        let mut renderer = CpuRenderer::default();
+        renderer.resize(100, 50);
+        renderer
+    }
+
+    #[test]
+    fn shade_outside_window_does_nothing() {
+        let outside = [
+            (150, 40, 20, 20),
+            (150, 49, 20, 1),
+            (100, 49, 5, 5),
+            (-50, 10, 20, 20),
+            (10, 80, 20, 20),
+            (10, -30, 20, 20),
+        ];
+        for (x, y, width, height) in outside {
+            let mut renderer = renderer();
+            renderer.shade(Rect { x, y, width, height }, 0, 128);
+            assert!(renderer.pixels.iter().all(|&pixel| pixel == renderer.pixels[0]));
+        }
+    }
+
+    #[test]
+    fn shade_blends_the_visible_part() {
+        let mut renderer = renderer();
+        renderer.pixels.fill(0xff_ff_ff);
+        renderer.shade(Rect { x: 90, y: 40, width: 30, height: 30 }, 0, 255);
+        assert_eq!(renderer.pixels[45 * 100 + 95], 0);
+        assert_eq!(renderer.pixels[45 * 100 + 89], 0xff_ff_ff);
     }
 }

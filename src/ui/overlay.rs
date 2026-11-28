@@ -155,6 +155,10 @@ impl Overlay {
     }
     pub fn type_text(&mut self, text: &str) {
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        // Nothing to insert: keep the field, even when all text is selected.
+        if text.is_empty() {
+            return;
+        }
         self.note.clear();
         if self.select_all {
             self.input().clear();
@@ -191,6 +195,10 @@ impl Overlay {
                 self.caret = None;
                 return;
             }
+            // Left goes to the start and Right to the end of the text.
+            let has_text = !self.input().is_empty();
+            self.caret = if back && has_text { Some(0) } else { None };
+            return;
         }
         let at = self.caret();
         let field = self.input();
@@ -204,5 +212,45 @@ impl Overlay {
         } else {
             self.caret = (target < len).then_some(target);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selected_field(text: &str) -> Overlay {
+        let mut overlay = Overlay::new(Kind::Find);
+        overlay.query = text.to_owned();
+        overlay.select_all = true;
+        overlay
+    }
+
+    #[test]
+    fn left_with_all_selected_goes_to_the_start() {
+        let mut overlay = selected_field("hello");
+        overlay.edit(true, false);
+        assert!(!overlay.select_all);
+        assert_eq!(overlay.caret(), 0);
+        assert_eq!(overlay.query, "hello");
+    }
+
+    #[test]
+    fn right_with_all_selected_goes_to_the_end() {
+        let mut overlay = selected_field("hello");
+        overlay.caret = Some(1);
+        overlay.edit(false, false);
+        assert!(!overlay.select_all);
+        assert_eq!(overlay.caret(), 5);
+    }
+
+    #[test]
+    fn empty_paste_keeps_the_selected_text() {
+        let mut overlay = selected_field("hello");
+        overlay.type_text("\r\n\t");
+        assert_eq!(overlay.query, "hello");
+        assert!(overlay.select_all);
+        overlay.type_text("x");
+        assert_eq!(overlay.query, "x");
     }
 }

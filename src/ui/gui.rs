@@ -7,7 +7,7 @@ use crate::ui::{
 };
 use crate::core::markdown::Format;
 use crate::render::theme::mix;
-use cosmic_text::{Style as FontStyle, Weight};
+use cosmic_text::{Style as FontStyle, Weight, Wrap};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Look {
@@ -49,6 +49,15 @@ fn hovered(base: u32, p: Palette) -> u32 {
     mix(base, p.text, if p.light { 0.07 } else { 0.09 })
 }
 
+/// First tab shown in a strip that holds `fit` tabs. The active tab sits in the middle, so
+/// tabs on both sides stay reachable.
+fn first_visible_tab(active: usize, count: usize, fit: usize) -> usize {
+    if count <= fit {
+        return 0;
+    }
+    active.saturating_sub(fit / 2).min(count - fit)
+}
+
 impl App {
     /// Soft drop shadow built from stacked translucent layers.
     pub(super) fn soft_shadow(&mut self, rect: Rect) {
@@ -77,15 +86,18 @@ impl App {
     pub(super) fn hot(&self, rect: Rect) -> bool {
         contains(rect, self.mouse.x, self.mouse.y) && (self.in_modal || !self.modal())
     }
+    /// Text that may wrap onto more lines inside `rect`.
     pub(super) fn label(&mut self, text: &str, rect: Rect, size: f32, tint: u32) {
-        self.label_face(text, rect, size, tint, Face::Normal);
+        self.label_face(text, rect, size, tint, Face::Normal, Wrap::WordOrGlyph);
     }
-    pub(super) fn label_face(&mut self, text: &str, rect: Rect, size: f32, tint: u32, face: Face) {
+    /// With `Wrap::None`, text wider than `rect` is clipped, not moved to a hidden second line.
+    pub(super) fn label_face(&mut self, text: &str, rect: Rect, size: f32, tint: u32, face: Face, wrap: Wrap) {
         let font = self.text_font();
-        let key = format!("{text}\0{}\0{size}\0{tint}\0{font}\0{}", rect.width, face as u8);
+        let key = format!("{text}\0{}\0{size}\0{tint}\0{font}\0{}\0{}", rect.width, face as u8, wrap as u8);
         let buffer = self.labels.entry(key).or_insert_with(|| {
             let mut buffer = Buffer::new_empty(Metrics::new(size, size * 1.5));
             buffer.set_size(Some(rect.width as f32), Some(rect.height as f32));
+            buffer.set_wrap(wrap);
             buffer.set_text(text, &face_attrs(&font, tint, face), Shaping::Advanced, None);
             buffer
         });
@@ -148,6 +160,7 @@ impl App {
             size,
             tint,
             face,
+            Wrap::None,
         );
     }
     pub(super) fn fit(&mut self, text: &str, width: f32, size: f32) -> String {
@@ -461,12 +474,7 @@ impl App {
         let count = pane.tabs.len().max(1) as u32;
         let width = (usable / count).clamp(self.su(100.), self.su(190.));
         let fit = (usable / width).max(1) as usize;
-        let first = if pane.tabs.len() <= fit {
-            0
-        } else {
-            pane.active.saturating_sub(fit - 1)
-        };
-        (first, fit, width)
+        (first_visible_tab(pane.active, pane.tabs.len(), fit), fit, width)
     }
     fn paint_tabs(&mut self, pane: &Pane, pane_id: u64, rect: Rect, header: u32, p: Palette) {
         self.renderer.fill(Rect { height: header, ..rect }, p.surface);
@@ -758,16 +766,10 @@ impl App {
                 height: thumb,
                 ..scrollbar
             };
-            let hover = contains(
-                Rect { x: scrollbar.x - 6, width: self.su(16.), ..scrollbar },
-                self.mouse.x,
-                self.mouse.y,
-            );
+            let grab = Rect { x: scrollbar.x - self.s(6.), width: self.su(16.), ..scrollbar };
+            let hover = self.hot(grab);
             self.renderer.fill_round(track, self.su(3.), if hover { p.muted } else { p.border });
-            self.hits.push((
-                Rect { x: scrollbar.x - self.s(6.), width: self.su(16.), ..scrollbar },
-                Hit::Scrollbar(id),
-            ));
+            self.hits.push((grab, Hit::Scrollbar(id)));
         }
     }
     fn paint_findbar(&mut self, rect: Rect, p: Palette) {
@@ -1015,10 +1017,17 @@ impl App {
         ));
     }
     pub(super) fn scroll_outline(&mut self, rows: i32) {
-        let Some(tab) = self.active_id().and_then(|id| self.tabs.get(&id)) else {
+        let Some(id) = self.active_id() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(&id) else {
             return;
         };
         let headings = &tab.blocks.headings;
+        if self.outline_tab != Some(id) {
+            self.outline_tab = Some(id);
+            self.outline_top = 0;
+        }
         for _ in 0..rows.abs() {
             let next = if rows > 0 {
                 headings.range(self.outline_top + 1..).next().map(|(l, _)| *l)
@@ -1044,6 +1053,17 @@ impl App {
             self.label("Headings appear here. Start a line with # to make one.", note, 11.5 * self.scale, p.muted);
             return;
         }
+        // Each tab has its own scroll position and folds. Forget folds of lines that are
+        // no longer headings, and keep the top row on a heading.
+        if self.outline_tab != Some(id) {
+            self.outline_tab = Some(id);
+            self.outline_top = 0;
+        }
+        let headings = &tab.blocks.headings;
+        self.folded.retain(|(tab_id, line)| *tab_id != id || headings.contains_key(line));
+        if let Some((&last, _)) = headings.iter().next_back() {
+            self.outline_top = self.outline_top.min(last);
+        }
         let current = tab.document.text.char_to_line(tab.document.cursor);
         let active_heading = tab.blocks.headings.range(..=current).next_back().map(|(line, _)| *line);
         let row_height = self.s(28.);
@@ -1054,7 +1074,7 @@ impl App {
                 break;
             };
             rows.push((line, *level, name.clone()));
-            if self.folded.contains(&line) {
+            if self.folded.contains(&(id, line)) {
                 let next = tab.blocks.levels[..*level as usize]
                     .iter()
                     .filter_map(|level| level.range(line + 1..).next().map(|(&line, _)| line))
@@ -1082,7 +1102,7 @@ impl App {
             }
             let offset = (level as i32 - 1) * self.s(10.);
             let arrow = Rect { x: row.x + self.s(2.) + offset, width: self.su(18.), ..row };
-            self.put(if self.folded.contains(&line) { "▸" } else { "▾" }, arrow, 11., p.muted, Face::Normal, Align::Center);
+            self.put(if self.folded.contains(&(id, line)) { "▸" } else { "▾" }, arrow, 11., p.muted, Face::Normal, Align::Center);
             let text_x = row.x + self.s(22.) + offset;
             let width = (row.x + row.width as i32 - text_x).max(10);
             let text = self.fit(&name, width as f32, 12.5);
@@ -1206,10 +1226,28 @@ impl App {
                 shown.push('│');
             }
             shown.extend(&chars[at..]);
-            // Keep the end of long text (where the caret usually is) in view.
-            let keep = (inner.width as f32 / (7.5 * self.scale)) as usize;
-            let skip = shown.chars().count().saturating_sub(keep.max(8));
-            let visible: String = shown.chars().skip(if caret.is_none() { skip } else { 0 }).collect();
+            // Cut the text at the front until the caret is inside the field. The text after
+            // the caret is clipped by the label.
+            let shown: Vec<char> = shown.chars().collect();
+            let anchor = match (caret, focused) {
+                (None, _) => shown.len(),
+                (Some(_), true) => at + 1,
+                (Some(_), false) => 0,
+            };
+            let room = inner.width as f32;
+            let size = 15. * self.scale;
+            // The smallest `skip` for which the text up to the anchor fits (binary search).
+            let (mut low, mut high) = (0, anchor);
+            while low < high {
+                let mid = (low + high) / 2;
+                let head: String = shown[mid..anchor].iter().collect();
+                if self.measure(&head, size, Face::Normal) <= room {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            let visible: String = shown[low..].iter().collect();
             self.put(&visible, inner, 15., p.text, Face::Normal, Align::Left);
         }
         self.hits.push((rect, Hit::Do(hit)));
@@ -1710,5 +1748,31 @@ fn face_attrs(font: &str, tint: u32, face: Face) -> Attrs<'_> {
         Face::Bold => attrs.weight(Weight::BOLD),
         Face::Italic => attrs.style(FontStyle::Italic),
         Face::Normal => attrs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_visible_tab;
+
+    #[test]
+    fn all_tabs_fit() {
+        assert_eq!(first_visible_tab(3, 4, 5), 0);
+        assert_eq!(first_visible_tab(0, 5, 5), 0);
+    }
+
+    #[test]
+    fn active_tab_is_in_view_with_tabs_on_both_sides() {
+        // 10 tabs, 5 fit: tabs 5..10 show for active 7, so tabs 8 and 9 stay reachable.
+        assert_eq!(first_visible_tab(7, 10, 5), 5);
+        for count in 1..20 {
+            for fit in 1..=count {
+                for active in 0..count {
+                    let first = first_visible_tab(active, count, fit);
+                    assert!(first <= active && active < first + fit);
+                    assert!(first + fit <= count);
+                }
+            }
+        }
     }
 }
