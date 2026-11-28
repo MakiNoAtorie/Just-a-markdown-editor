@@ -11,7 +11,8 @@ pub struct Settings {
     pub code_font: String,
     pub show_markers: bool,
     pub font_size: f32,
-    #[serde(default)]
+    /// Line width limit in pixels; `None` is unlimited. A missing key uses the default.
+    #[serde(with = "max_width")]
     pub max_width: Option<f32>,
     pub typewriter: bool,
     pub autosave: bool,
@@ -21,6 +22,18 @@ pub struct Settings {
     /// Whether Windows is currently in light mode; only used when `theme` is "system".
     #[serde(skip)]
     pub system_light: bool,
+}
+/// `max_width = 0` in settings.toml means unlimited, so that the value is written explicitly.
+/// An omitted key then means the default width, also in files written by hand.
+mod max_width {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(width: &Option<f32>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f32(width.unwrap_or(0.))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f32>, D::Error> {
+        let width = f32::deserialize(deserializer)?;
+        Ok((width != 0.).then_some(width))
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -54,7 +67,7 @@ impl Settings {
             .max_width
             .is_some_and(|w| !w.is_finite() || !(240.0..=10000.0).contains(&w))
         {
-            return Err("Maximum width must be between 240 and 10000 pixels".into());
+            return Err("Maximum width must be 0 (unlimited) or between 240 and 10000 pixels".into());
         }
         if !(1..=4096).contains(&settings.undo_limit_mb) {
             return Err("Undo limit must be between 1 and 4096 MB".into());
@@ -133,6 +146,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.max_width = None;
         settings.keymap.insert("bold".into(), "Ctrl+Alt+B".into());
+        assert!(settings.serialize().contains("max_width = 0"));
         let parsed = Settings::parse(&settings.serialize()).unwrap();
         assert!(parsed.max_width.is_none());
         assert_eq!(parsed.keymap["bold"], "Ctrl+Alt+B");
@@ -166,5 +180,15 @@ mod tests {
             Some(SessionSplit::Split { down: false, .. })
         ));
         assert!(!source.contains("editor_font"));
+    }
+    #[test]
+    fn missing_max_width_uses_the_default_width() {
+        assert_eq!(Settings::parse("theme = \"light\"").unwrap().max_width, Some(920.));
+        assert_eq!(Settings::parse("max_width = 700").unwrap().max_width, Some(700.));
+        assert_eq!(Settings::parse("max_width = 640.5").unwrap().max_width, Some(640.5));
+        assert!(Settings::parse("max_width = 0").unwrap().max_width.is_none());
+        assert!(Settings::parse("max_width = 100").is_err());
+        let width = Settings::parse(&Settings::default().serialize()).unwrap().max_width;
+        assert_eq!(width, Some(920.));
     }
 }
