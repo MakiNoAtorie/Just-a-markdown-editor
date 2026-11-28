@@ -280,9 +280,38 @@ fn next_match(ranges: &[(usize, usize)], from: usize, forward: bool) -> usize {
         if index == 0 { ranges.len() - 1 } else { index - 1 }
     }
 }
+/// The position in `after` at the same line and column as `position` in `before`.
+/// Replace All keeps the line breaks (find bar fields have none), so this keeps the view
+/// top on its line when the text before it gets longer or shorter.
+fn same_line_column(before: &Rope, after: &Rope, position: usize) -> usize {
+    let position = position.min(before.len_chars());
+    let line = before.char_to_line(position);
+    let column = position - before.line_to_char(line);
+    let line = line.min(after.len_lines() - 1);
+    let end = if line + 1 < after.len_lines() {
+        after.line_to_char(line + 1)
+    } else {
+        after.len_chars()
+    };
+    (after.line_to_char(line) + column).min(end)
+}
 #[cfg(test)]
 mod helper_tests {
     use super::*;
+    #[test]
+    fn same_line_column_keeps_the_line_after_replace_all() {
+        let before = Rope::from_str("a foo\nb foo\nc\n");
+        let longer = Rope::from_str("a barbaz\nb barbaz\nc\n");
+        let shorter = Rope::from_str("a \nb \nc\n");
+        // A top at the start of line 2 stays at the start of line 2.
+        assert_eq!(same_line_column(&before, &longer, 12), 18);
+        assert_eq!(same_line_column(&before, &shorter, 12), 6);
+        assert_eq!(same_line_column(&before, &longer, 0), 0);
+        // A column past the end of the new line stops at the start of the next line.
+        assert_eq!(same_line_column(&before, &shorter, 10), 6);
+        // A top past the end of the text stays inside the new text.
+        assert_eq!(same_line_column(&before, &shorter, 999), shorter.len_chars());
+    }
     #[test]
     fn task_mark_needs_a_box_around_the_mark() {
         let text = Rope::from_str("- [ ] a\n- [x] b\n- [X]\n[y] x");
@@ -3624,6 +3653,12 @@ impl ApplicationHandler<UserEvent> for App {
                             tab.document.mark_saved(revision, snapshot);
                             tab.guard_save = true;
                             tab.disk_epoch += 1;
+                            // A save does not change the text, so find results stay valid.
+                            if let Some(source) =
+                                self.find_source.as_mut().filter(|s| s.0 == id && s.1 == epoch)
+                            {
+                                source.1 = tab.disk_epoch;
+                            }
                             tab.external = None;
                             if tab.document.dirty() {
                                 tab.edited = Some(Instant::now());
@@ -3873,10 +3908,14 @@ impl ApplicationHandler<UserEvent> for App {
                     } else if let Some(done) = result {
                         // One edit, so one undo step, that covers only the first to the last match.
                         let doc = &mut tab.document;
+                        let before = doc.text.clone();
                         doc.replace_rope(done.range, done.text);
                         let len = doc.text.len_chars();
                         doc.cursor = done.carets[0].min(len);
                         doc.anchor = done.carets[1].min(len);
+                        // `top` is a char index, so changes above it would start the view
+                        // in the middle of a line.
+                        tab.view.top = same_line_column(&before, &tab.document.text, tab.view.top);
                         self.edited(id);
                         // Search again, but do not move the caret to a result.
                         self.refresh_overlay();
