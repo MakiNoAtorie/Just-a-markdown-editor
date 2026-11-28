@@ -248,8 +248,8 @@ impl App {
     }
     /// Ends the title edit of the untitled tab of `edit`: the title names the note. With a
     /// workspace, this creates the file in the folder selected in the tree, and the tab
-    /// gets the file. Without a workspace, Enter opens Save as with the name; when the
-    /// title only lost the focus, the name waits for the next save. An empty title removes
+    /// gets the file. Without a workspace, the name waits for the next save, which opens
+    /// Save as with that name. An empty title removes
     /// the name. Returns false like `commit_title`.
     fn name_untitled(&mut self, edit: TitleEdit, explicit: bool) -> bool {
         let id = edit.tab;
@@ -308,8 +308,9 @@ impl App {
                 let work = Work { root, operation: FileOp::Create(path), title: Some(id) };
                 self.spawn_operation(storage, self.generation, work);
             }
-            _ if explicit => self.save(id, true),
-            _ => self.status = format!("Save the note to make the file {name}."),
+            // Without a workspace there is no folder for the file. A Save as dialog here
+            // would interrupt the writing, so the name waits for the first save.
+            _ => self.status = format!("Ctrl+S saves the note as {name}."),
         }
         self.title();
         true
